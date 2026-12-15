@@ -599,7 +599,7 @@ AAudioLoader::signature_I_PSCPM AAudioLoader::load_I_PSCPM(const char *functionN
 // which is the first version to support Android B (API 36).
 #if __NDK_MAJOR__ >= 30
 
-    ASSERT_INT32(AAudio_DeviceType);
+    static_assert(sizeof(AAudio_DeviceType) == sizeof(int32_t), ERRMSG); // an int32_t-based enum from NDK 30
     static_assert((int32_t)DeviceType::BuiltinEarpiece == AAUDIO_DEVICE_BUILTIN_EARPIECE, ERRMSG);
     static_assert((int32_t)DeviceType::BuiltinSpeaker == AAUDIO_DEVICE_BUILTIN_SPEAKER, ERRMSG);
     static_assert((int32_t)DeviceType::WiredHeadset == AAUDIO_DEVICE_WIRED_HEADSET, ERRMSG);
