@@ -113,7 +113,12 @@ object Ps2Input {
     /** A press from the screen (a hint tapped, Back): to PS2 Mode's screens, or to the main menu. */
     fun dispatch(b: Ps2Button) {
         if (Ps2Shutdown.running.value) return
-        if (Ps2Ui.takesPad()) Ps2Ui.handle(b) else queue.add(b)
+        when {
+            Ps2Ui.takesPad() -> Ps2Ui.handle(b)
+            // The PSBBN Collection in place of the main menu takes the pad while it shows.
+            com.armsx2.ui.ps2.psbbn.PsbbnFrontend.covering -> com.armsx2.ui.ps2.psbbn.PsbbnFrontend.press(b)
+            else -> queue.add(b)
+        }
     }
 
     private fun isVolumeKey(code: Int) =

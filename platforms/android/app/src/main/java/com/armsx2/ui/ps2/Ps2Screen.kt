@@ -92,6 +92,8 @@ fun Ps2Screen() {
                 modifier = Modifier.fillMaxSize(),
             )
         }
+        // The PSBBN Game Collection in place of the main menu, when the user's PSBBN files are there.
+        com.armsx2.ui.ps2.psbbn.PsbbnFrontend.Layer(home)
         Ps2Overlay(home, settings)
         Ps2Routes()
     }

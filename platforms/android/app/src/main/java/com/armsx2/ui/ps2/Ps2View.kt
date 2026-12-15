@@ -270,7 +270,9 @@ class Ps2View(
                 val kind = Ps2Room.kind
                 val room = kind != Ps2Room.Kind.NONE && !Ps2Ui.panelOpen()
                 val inGame = Ps2InGame.open.value
-                if (!room && (Ps2Ui.takesPad() || Ps2Ui.panelOpen() || inGame)) {
+                // The PSBBN Collection over the main menu covers it the same way.
+                val psbbn = com.armsx2.ui.ps2.psbbn.PsbbnFrontend.covering
+                if (!room && (Ps2Ui.takesPad() || Ps2Ui.panelOpen() || inGame || psbbn)) {
                     // Under the Browser (or with its lists held by the in-game menu) the scene's last
                     // picture is never what shows next: the main menu comes back from black, a game
                     // takes the screen. Kept, it showed for a frame or two as the Browser went (the
@@ -677,6 +679,9 @@ internal class Ps2Scene(
     /** An arrival waiting for the next frame drawn. */
     private var arriveNext = false
 
+    /** The boot's end has been told to the PSBBN frontend. */
+    private var bootSignalled = false
+
     private fun startLeave(f: Float) {
         leaveAt = f
         arriveAt = -1f
@@ -714,6 +719,8 @@ internal class Ps2Scene(
         prepare(w, h, scale)
         val f = t * FIELDS
         lastF = f
+        // The boot is over: the PSBBN Collection (when there is one) takes the main menu's place.
+        if (!bootSignalled && menuUp(f)) { bootSignalled = true; com.armsx2.ui.ps2.psbbn.PsbbnFrontend.osdBooted() }
         syncClock(f)
         if (arriveNext) { arriveNext = false; startArrive(f) }
         if (!musicStarted && t >= FOG_IN) {

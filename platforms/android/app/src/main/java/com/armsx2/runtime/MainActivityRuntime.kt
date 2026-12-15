@@ -3028,12 +3028,15 @@ open class MainActivityRuntime : ComponentActivity() {
 
         val glVersion = getSupportedGLESVersion(this)
 
-        if (glVersion < 3.1) {
+        // Debug builds can be let onto an emulator (prefs "debug.allowEmulator") to work on the menus:
+        // neither the emulator nor its GPU is refused then (games still need a device to run).
+        val emulatorAllowed = com.armsx2.BuildConfig.DEBUG && prefs.getBoolean("debug.allowEmulator", false)
+        if (glVersion < 3.1 && !emulatorAllowed) {
             eState.value = EmuState.RENDER_UNSUPPORTED
             println("RENDER_UNSUPPORTED")
         }
 
-        if (isAndroidEmulator()) {
+        if (isAndroidEmulator() && !emulatorAllowed) {
             eState.value = EmuState.EMULATOR_UNSUPPORTED
             println("DEVICE_UNSUPPORTED")
         }

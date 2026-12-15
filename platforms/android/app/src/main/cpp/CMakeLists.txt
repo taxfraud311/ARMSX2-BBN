@@ -493,3 +493,6 @@ if(ARMSX2_ENABLE_LSFG)
 	# test in place would silently drop the define and ship the toggle with nothing behind it.
 	target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAS_LSFG=1)
 endif()
+
+# PSBBN frontend for PS2 Mode (psbbn/): the Game Collection drawn in place of the BIOS main menu.
+add_subdirectory(psbbn)
