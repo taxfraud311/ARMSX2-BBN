@@ -230,6 +230,14 @@ JNIEXPORT jboolean JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_start(JNIEnv
     S->e.platform.systemCommand = [](const std::string& c, const std::vector<std::string>& a) {
         LOGI("SystemCommand %s (%zu args)", c.c_str(), a.size());
     };
+    // PSBBN's effects (sndSePlay); its music is PS2 Mode's to play (PsbbnSound), so bgm is not hooked.
+    S->e.platform.playSe = [](int n) {
+        JNIEnv* je = env();
+        static jmethodID m = je->GetStaticMethodID(gBridge, "playSe", "(I)V");
+        if (!m) { je->ExceptionClear(); return; }
+        je->CallStaticVoidMethod(gBridge, m, (jint)n);
+        if (je->ExceptionCheck()) { je->ExceptionDescribe(); je->ExceptionClear(); }
+    };
     S->e.platform.launchGame = [](const GameEntry& g) {
         JNIEnv* je = env();
         jmethodID m = je->GetStaticMethodID(gBridge, "launch", "(Ljava/lang/String;)Z");

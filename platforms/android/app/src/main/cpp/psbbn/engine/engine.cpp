@@ -268,6 +268,16 @@ int Engine::loadTexture(const std::string& uri, const std::string& baseDir, int*
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
         Image img;
         if (d.empty() || !decodeImage(d, img)) { LOGW("cover undecodable: %s", g->cover.c_str()); return 0; }
+        // PSBBN's jackets are square: box art (3:4 and the like) is cut to its centre square.
+        if (img.w != img.h && img.w > 0 && img.h > 0) {
+            int s = std::min(img.w, img.h), x0 = (img.w - s) / 2, y0 = (img.h - s) / 2;
+            Image sq;
+            sq.w = sq.h = s;
+            sq.rgba.resize(size_t(s) * s * 4);
+            for (int y = 0; y < s; y++)
+                std::memcpy(&sq.rgba[size_t(y) * s * 4], &img.rgba[(size_t(y0 + y) * img.w + x0) * 4], size_t(s) * 4);
+            img = std::move(sq);
+        }
         if (w) *w = img.w;
         if (h) *h = img.h;
         int id = addTexture(std::move(img), g->cover);

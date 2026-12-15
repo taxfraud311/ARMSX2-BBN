@@ -51,6 +51,35 @@ object Ps2Music {
     /** The BIOS whose music plays; PS2 Mode sets it as it starts. */
     fun setBios(file: File) { biosFile = file }
 
+    /** Where a song's data comes from: an instrument bank's header and bodies, and the sequence. */
+    class Source(val key: String, val load: () -> Triple<ByteArray, ByteArray, ByteArray>?)
+
+    /**
+     * Music that takes the place of every BIOS theme while set (the PSBBN frontend's): what plays
+     * goes on through the screens that would each have asked for their own.
+     */
+    @Volatile private var override: Source? = null
+
+    fun setOverride(source: Source?) {
+        synchronized(this) {
+            if (override?.key == source?.key) return
+            override = source
+        }
+        wanted?.let { play(it) }
+    }
+
+    private fun sourceFor(theme: Theme): Source? {
+        override?.let { return it }
+        val bios = biosFile ?: return null
+        return Source("bios:${bios.absolutePath}:${theme.resource}") {
+            val rom = Ps2Bios.open(bios) ?: return@Source null
+            val hd = rom.resource("SNDIMAGE", "SNDBOOTH") ?: return@Source null
+            val bd = rom.resource("SNDIMAGE", "SNDBOOTB") ?: return@Source null
+            val sq = rom.resource("SNDIMAGE", theme.resource) ?: return@Source null
+            Triple(hd, bd, sq)
+        }
+    }
+
     /** The theme the screen showing wants, music on or off (null: none, as after [stop]). */
     @Volatile private var wanted: Theme? = null
 
@@ -58,16 +87,17 @@ object Ps2Music {
     @Synchronized
     fun play(theme: Theme) {
         wanted = theme
-        val bios = biosFile ?: return
+        val source = sourceFor(theme) ?: return
         if (!enabled.value) { silence(); return }
         val now = player
-        if (now != null && now.theme == theme && !now.ending) {
+        if (now != null && now.source.key == source.key && !now.ending) {
             // Held where it was (a game ran, the pause menu closed): it goes on from there.
             if (now.holding) now.hold(false)
             return
         }
         now?.end()
-        player = Player(theme, bios).also { it.start() }
+        Log.i(Ps2View.TAG, "music: ${source.key.substringBefore(':')} ${source.key.substringAfterLast(':')}")
+        player = Player(source).also { it.start() }
     }
 
     /**
@@ -306,7 +336,7 @@ object Ps2Music {
     /** How long a hold waits before the music starts to fade (a pause menu closing as its game closes). */
     private const val HOLD_GRACE_NS = 400_000_000L
 
-    private class Player(val theme: Theme, val bios: File) : Thread("ps2-music") {
+    private class Player(val source: Source) : Thread("ps2-music") {
         @Volatile var ending = false
         /**
          * When it is to fade out and wait where the song is ([Ps2Music.hold]), System.nanoTime, or 0.
@@ -332,10 +362,7 @@ object Ps2Music {
         }
 
         private fun play() {
-            val rom = Ps2Bios.open(bios) ?: return
-            val hd = rom.resource("SNDIMAGE", "SNDBOOTH") ?: return
-            val bd = rom.resource("SNDIMAGE", "SNDBOOTB") ?: return
-            val sq = rom.resource("SNDIMAGE", theme.resource) ?: return
+            val (hd, bd, sq) = source.load() ?: return
             val programs = Ps2Sound.programs(hd)
             val song = parse(sq)
             if (song.notes.isEmpty()) return

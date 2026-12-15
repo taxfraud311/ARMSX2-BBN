@@ -64,6 +64,9 @@ internal object PsbbnBridge {
 
     @JvmStatic fun openSystemConfig() { main.post { PsbbnFrontend.openSystemConfig() } }
 
+    /** sndSePlay(n): PSBBN's effect n. */
+    @JvmStatic fun playSe(n: Int) = PsbbnSound.playSe(n)
+
     /** A game chosen in the Collection, by its id ([GameInfo.uri]); false when it is not in the library. */
     @JvmStatic fun launch(id: String): Boolean {
         val game = PsbbnFrontend.games[id] ?: return false
@@ -211,7 +214,13 @@ object PsbbnFrontend {
     fun Layer(home: HomeViewModel) {
         val context = LocalContext.current
         if (!PsbbnNative.loaded) return
-        val root = remember { assetRoot(context) } ?: return
+        // Looked for again after an import ([PsbbnImport]).
+        val root = remember(PsbbnImport.generation.intValue) { assetRoot(context) }
+        LaunchedEffect(root) {
+            // PSBBN's music takes the place of PS2 Mode's; without the files, PS2 Mode's own plays.
+            if (root == null) PsbbnSound.unload() else PsbbnSound.load(context, File(root, "opt0/bn/bn"))
+        }
+        if (root == null) return
         LaunchedEffect(root) { ready.value = withContext(Dispatchers.Default) { PsbbnNative.start(root.absolutePath) } }
         if (!ready.value) return
         launcher = { game -> home.launch(game) }
@@ -223,7 +232,13 @@ object PsbbnFrontend {
         if (covering != showing) Log.i(TAG, "Collection ${if (showing) "shown" else "hidden"}")
         covering = showing
         // Back from the Browser or System Configuration: the engine is told, and its clock starts again from now.
-        LaunchedEffect(showing) { if (showing) PsbbnNative.returned() }
+        LaunchedEffect(showing) {
+            if (showing) {
+                PsbbnNative.returned()
+                // The Collection has music of its own (PSBBN's, through PS2 Mode's player), back from a game too.
+                com.armsx2.ui.ps2.Ps2Music.play(com.armsx2.ui.ps2.Ps2Music.Theme.MENU)
+            }
+        }
         DisposableEffect(Unit) { onDispose { covering = false } }
         if (!showing) return
         val lifecycle = LocalLifecycleOwner.current.lifecycle
