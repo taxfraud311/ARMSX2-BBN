@@ -59,7 +59,7 @@ void cancelAnim(Object* o, uint32_t kind) {
 Animation* addAnim(Object* o, uint32_t kind, float durMs, float delayMs, int func) {
     cancelAnim(o, kind);
     auto a = std::make_unique<Animation>();
-    a->kind = kind; a->duration = durMs * 0.001f; a->delay = delayMs * 0.001f; a->mode = func;
+    a->kind = kind; a->init(durMs, delayMs, func);
     o->anims.push_back(std::move(a));
     return o->anims.back().get();
 }
@@ -442,22 +442,24 @@ NATIVE(AnimTimerManager) {
 }
 static uint32_t animKind(int n) { static const uint32_t k[] = {K("ANMP"), K("ANMR"), K("ANMS"), K("ANMC"), K("ANMT")}; return n >= 0 && n < 5 ? k[n] : 0; }
 NATIVE(AnimGetState) {
-    // returns 1 while the animation of that kind is still running
+    // bn: 1 while the delay runs, 2 while animating, 0 when finished or absent
     Object* o = c.obj(1); if (!o) return 0;
     Animation* a = findAnim(o, animKind(c.i(2)));
-    return a && !a->state ? 1 : 0;
+    if (!a || a->state) return 0;
+    return a->t < a->delay ? 1 : 2;
 }
 NATIVE(AnimGetCurrTime) {
+    // bn returns Animation::GetCurrValue: the eased value, 0..1 (scripts mix positions with it)
     Object* o = c.obj(1); if (!o) return 0;
     Animation* a = findAnim(o, animKind(c.i(2)));
-    return a ? fToCell(std::max(0.0f, a->t - a->delay) * 1000) : 0;
+    return a ? fToCell(a->value) : 0;
 }
 NATIVE(AnimDoTimer) {
+    // bn Animation::DoTimer: advances that animation by one frame times the given rate
     Object* o = c.obj(1); if (!o) return 0;
-    Animation* a = findAnim(o, K("ANMT"));
+    Animation* a = findAnim(o, animKind(c.i(2)));
     if (!a) return fToCell(1);
-    float u = a->duration > 0 ? std::min(1.0f, std::max(0.0f, a->t - a->delay) / a->duration) : 1;
-    return fToCell(u);
+    return fToCell(a->step(Animation::kFrame * c.f(3)));
 }
 // bn AnimMod*: retarget the running animation, or set the value directly when none is running.
 NATIVE(AnimModMove) { Object* o = c.obj(1); if (!o) return 0; vec4 v(c.f(2), c.f(3), c.f(4), 1); if (Animation* a = findAnim(o, K("ANMP"))) a->to = v; else setPosIn(o, v, nullptr); return 0; }

@@ -301,8 +301,16 @@ struct Animation {
     uint32_t kind;              // ANMP, ANMR (rotation/quat), ANMS, ANMC, ANMT
     vec4 from, to, p0, p1;      // p0/p1: hermite tangents
     float duration = 1, t = 0, delay = 0;
-    int mode = 0;               // 0 once, 1 loop, 2 pingpong
+    // bn easing function (Animation::DoFunc): 1 linear, 2 slower (sqrt), 3 faster (square),
+    // 4 interpolate (smoothstep), 5 anguler (sine), 6 exponent (eases out a fixed share per frame)
+    int mode = 0;
     int state = 0;              // 0 running, 1 finished
+    float value = 0;            // current eased value, 0..1 (bn Animation::GetCurrValue)
+    float k = 1;                // exponent: share of the remaining distance covered per frame
+    float acc = 0;              // exponent: time not yet stepped, in seconds
+    static constexpr float kFrame = 1.0f / 60;   // bn steps its animations once per 60 Hz frame
+    void init(float durMs, float delayMs, int func);
+    float step(float dt);       // advance the timer (bn Animation::DoTimer); returns the value
     bool hermite = false, euler = false;
     bool apply(Object* o, float dt);
 };

@@ -44,24 +44,66 @@ bool Object::effectiveVisible() const {
 }
 
 // ---------------- Animation ----------------
+// bn Animation::DoFunc: the easing numbers scripts pass to Anim* and AnimTimerManager.
 static float ease(int func, float t) {
+    if (t >= 1) return 1;
+    if (t <= 0) return 0;
     switch (func) {
-    case 1: return t * t;                                   // faster (accelerate)
-    case 2: return 1 - (1 - t) * (1 - t);                    // slower (decelerate)
-    case 3: return 1 - powf(2, -10 * t);                     // exponent
-    case 4: return 0.5f - 0.5f * cosf(t * (float)M_PI);      // anguler (sine)
-    case 5: return t * t * (3 - 2 * t);                      // interpolate (smoothstep)
-    default: return t;                                       // linear
+    case 2: return sqrtf(t);                                 // slower (decelerate)
+    case 3: return t * t;                                    // faster (accelerate)
+    case 4: return t * t * (3 - 2 * t);                      // interpolate (hermite with zero tangents)
+    case 5: return 0.5f - 0.5f * cosf(t * (float)M_PI);      // anguler (sine)
+    default: return t;                                       // 1 linear
     }
+}
+
+// bn Animation::Animation(ms, delayMs, func): the duration is rounded to whole frames; the exponent
+// curve's per-frame share depends on that frame count.
+void Animation::init(float durMs, float delayMs, int func) {
+    mode = func; delay = delayMs * 0.001f; t = 0; acc = 0; value = 0; state = 0;
+    int n = (int)lroundf(durMs * 0.001f / kFrame);
+    duration = std::max(kFrame, n * kFrame * 0.999999f);
+    if (func == 6) {
+        static const float shortK[5] = {1.0f, 0.9615f, 0.78125f, 0.6369f, 0.5291f};
+        k = n < 5 ? shortK[std::max(0, n)] : 1.0f / ((n - 5) * 0.333333f + 2.2f);
+    }
+}
+
+// bn DoFuncExponent: each frame closes a share k of the remaining distance, gentler during the first
+// part of the duration; it ends when the value reaches 1 in float precision.
+static float exponentStep(const Animation& a, float u) {
+    float lead = 1.0f / (a.duration * 3 + 1);
+    float s = a.k;
+    if (u < lead) { float f = std::min(1.0f, a.duration * 0.5f); s *= f + u * ((1 - f) / lead); }
+    return a.value + (1 - a.value) * s;
+}
+
+float Animation::step(float dt) {
+    if (state) return value;
+    t += dt;
+    float local = t - delay;
+    if (local < 0) return value;
+    if (mode == 6) {
+        // stepped per 60 Hz frame whatever the display rate, as on the PS2
+        acc += std::min(dt, local);
+        while (acc >= kFrame && !state) {
+            acc -= kFrame;
+            float u = std::max(0.0f, local - acc) / duration;
+            value = exponentStep(*this, u);
+            if (value >= 1) { value = 1; state = 1; }
+        }
+        return value;
+    }
+    float u = duration > 0 ? std::min(1.0f, local / duration) : 1.0f;
+    value = ease(mode, u);
+    if (u >= 1) { value = 1; state = 1; }
+    return value;
 }
 
 bool Animation::apply(Object* o, float dt) {
     if (state) return false;
-    t += dt;
-    float local = t - delay;
-    if (local < 0) return true;
-    float u = duration > 0 ? std::min(1.0f, local / duration) : 1.0f;
-    float e = ease(mode, u);
+    if (t + dt < delay) { t += dt; return true; }
+    float e = step(dt);
     auto lerp = [&](const vec4& a, const vec4& b) { return a + (b - a) * e; };
     switch (kind) {
     case K("ANMP"):
@@ -80,8 +122,7 @@ bool Animation::apply(Object* o, float dt) {
     case K("ANMC"): o->color = lerp(from, to); break;
     default: break; // ANMT: timer only
     }
-    if (u >= 1) { state = 1; return false; }
-    return true;
+    return !state;
 }
 
 // ---------------- Script ----------------
