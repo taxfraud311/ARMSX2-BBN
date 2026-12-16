@@ -567,6 +567,7 @@ int Engine::builtinTexture(int n) {
 }
 
 void Engine::tickObject(Object* o, double dt) {
+    o->prePos = o->pos;   // bn GetPrePos: where the object was before this frame's motion
     const float rate = o->win && o->win->mode == 0 ? timerBoost : 1.0f;
     // Sped up, an exponent's last fraction of a pixel is not waited out.
     Animation::finishEps = rate > 1.01f ? 0.04f : 0.0f;

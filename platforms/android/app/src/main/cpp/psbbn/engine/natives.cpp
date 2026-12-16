@@ -403,14 +403,16 @@ NATIVE(AnimMoveLine) {
     return 0;
 }
 NATIVE(AnimMoveHermite) {
-    // AnimMoveHermite(obj, x, y, z, tension, dur, delay, func): tangents from previous motion
+    // bn amx_AnimMoveHermite(obj, x, y, z, dur, delay, func, k): a Hermite curve from where the object is
+    // to (x, y, z). It leaves along the object's current motion (position minus last frame's, times k)
+    // only when a move is already running; otherwise from rest. It always arrives at rest.
     Object* o = c.obj(1); if (!o) return 0;
     vec4 from = o->pos, to(c.f(2), c.f(3), c.f(4), 1);
-    vec4 vel = o->pos - o->prePos;
-    Animation* a = addAnim(o, K("ANMP"), c.f(6), c.f(7), c.i(8));
+    vec4 lead(0, 0, 0, 0);
+    if (findAnim(o, K("ANMP"))) { lead = (o->pos - o->prePos) * c.f(8); lead.w = 0; }
+    Animation* a = addAnim(o, K("ANMP"), c.f(5), c.f(6), c.i(7));
     a->hermite = true; a->from = from; a->to = to;
-    a->p0 = vel * c.f(5); a->p1 = (to - from) * c.f(5);
-    o->prePos = from;
+    a->p0 = lead; a->p1 = vec4(0, 0, 0, 0);
     return 0;
 }
 NATIVE(AnimRotate) {
