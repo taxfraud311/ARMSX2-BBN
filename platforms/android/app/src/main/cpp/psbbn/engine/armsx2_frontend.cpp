@@ -74,6 +74,10 @@ void Armsx2Frontend::tick(Engine& e) {
     } else if (introTicks == kTopAt) {
         e.pendingNav.push_back({"file:/opt0/bn/script/top.xml", "", 0});
     } else if (introTicks == kIntroEnd) {
+        // Open in the covers, ready to scroll: the state PSBBN saves when it launches a game, so that
+        // game.xml comes back to the cover the player left (mode 0, cover number). Cover 0 here.
+        e.variables["GameAlbumMode"] = "0";
+        e.variables["GameAlbumCurNo"] = "0";
         e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
         introTicks = -1;
         e.bgFade = 1;
