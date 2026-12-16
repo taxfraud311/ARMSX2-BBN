@@ -63,7 +63,12 @@ void Armsx2Frontend::startIntro(Engine& e) {
 void Armsx2Frontend::tick(Engine& e) {
     if (introTicks < 0) return;
     // Run before the engine's tick: what is queued here opens at the end of it.
+    if (introTicks <= kBgAt) e.bgFade = 0;
+    else if (introTicks < kBgAt + kBgFade) { float u = float(introTicks - kBgAt) / kBgFade; e.bgFade = u * u * (3 - 2 * u); }
+    else e.bgFade = 1;
     if (introTicks == kHold) {
+        // bg.xml opens with fg.xml, as at bn's start (fg.xml would open its own otherwise, which comes
+        // and goes until there is a main window); bgFade keeps the nebula back until kBgAt.
         e.pendingNav.push_back({"file:/opt0/bn/script/common/bg.xml", "", 1});
         e.pendingNav.push_back({"file:/opt0/bn/script/system/fg.xml", "", 2});
     } else if (introTicks == kTopAt) {
@@ -71,6 +76,7 @@ void Armsx2Frontend::tick(Engine& e) {
     } else if (introTicks == kIntroEnd) {
         e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
         introTicks = -1;
+        e.bgFade = 1;
         return;
     }
     introTicks++;

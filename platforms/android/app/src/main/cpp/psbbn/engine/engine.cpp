@@ -854,7 +854,8 @@ void Engine::buildDrawList(std::vector<DrawItem>& out, int viewW, int viewH) {
         for (Object* root : {w->scene, w->scene2d}) {
             Object* cam = root == w->scene ? w->camera : w->camera2d;
             size_t start = out.size();
-            for (Object* c : root->children) collect(c, viewProj(cam), out, w->alpha);
+            const float alpha = w->alpha * (w->mode == 1 ? bgFade : 1.0f);
+            for (Object* c : root->children) collect(c, viewProj(cam), out, alpha);
             if (widen > 1.01f) {
                 // Bands drawn the console's full width (the header, the rules above the button hints, a
                 // full-screen image) are stretched to the wider screen's edges.

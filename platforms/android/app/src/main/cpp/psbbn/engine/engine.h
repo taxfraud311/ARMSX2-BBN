@@ -227,6 +227,7 @@ public:
     std::map<int, int> systemParams;
     std::map<int, std::string> systemParamStr;
     bool traceNatives = false;
+    float bgFade = 1;       // extra fade on the bg window (the nebula): the frontend brings it up in the start-up
     float timerBoost = 1;   // how fast the main window's animations run: the frontend raises it while the covers are scrolled
     std::set<std::string> unimplementedSeen;
 

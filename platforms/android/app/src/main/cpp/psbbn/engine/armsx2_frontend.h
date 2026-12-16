@@ -34,9 +34,11 @@ struct Armsx2Frontend {
     // Still black: the engine is not run and nothing is drawn.
     bool holding() const { return introTicks >= 0 && introTicks < kHold; }
     static constexpr int kHold = 30;          // ticks of black after the boot's own black
-    static constexpr int kFadeUp = 45;        // ticks the page takes to come up from black
-    static constexpr int kTopAt = kHold + 84; // top.xml opens; its logo shows ~27 ticks on, 1.1 s after the fade
-    static constexpr int kIntroEnd = kTopAt + 182; // the top menu's text would come in at 184
+    static constexpr int kFadeUp = 20;        // the header and the footer come up on black (fg.xml)...
+    static constexpr int kBgAt = kHold + 40;  // ...then the nebula (bg.xml, open since kHold) fades in
+    static constexpr int kBgFade = 40;        // and fades in
+    static constexpr int kTopAt = kBgAt + kBgFade + 39; // top.xml: its logo shows ~27 ticks on, 1.1 s after the nebula
+    static constexpr int kIntroEnd = kTopAt + 182; // the top menu's text would come in at 186
     int introTicks = -1;
     // Inertia for the covers: Left or Right pressed again and again (a held pad's repeats) runs the
     // scroll's timer faster the longer it goes on, so a long Collection goes by quickly; it eases back

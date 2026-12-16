@@ -114,8 +114,8 @@ object PsbbnFrontend {
     internal const val TAG = "Psbbn"
     private const val FADE_OUT_MS = 350
     private const val FADE_IN_MS = 500
-    /** When top.xml opens in the start-up (Armsx2Frontend::kTopAt, 114 ticks at 60 Hz). */
-    private const val INTRO_MUSIC_MS = 1900L
+    /** When top.xml opens in the start-up (Armsx2Frontend::kTopAt, 149 ticks at 60 Hz). */
+    private const val INTRO_MUSIC_MS = 2480L
 
     /** The engine is running the user's PSBBN files. */
     val ready = mutableStateOf(false)
