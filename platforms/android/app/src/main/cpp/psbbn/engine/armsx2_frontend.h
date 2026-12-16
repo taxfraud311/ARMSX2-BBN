@@ -19,7 +19,28 @@ struct Armsx2Frontend {
     // Back from one of ARMSX2's screens: the album menu takes focus again, as Circle leaves the disc page.
     void returnFromScreen(Engine& e);
     void install(Engine& e);
+    // The finished draw list: while the covers have focus the album menu's rows go grey, and "Browser"
+    // (which leaves the Collection) is greyed further than PSBBN does, so the open row stands out.
+    void adjustDraw(Engine& e, std::vector<DrawItem>& items);
     bool inCollection(const Engine& e) const;
+    // PSBBN's own start-up (top.xml: the header, the clouds, the ring logo, the white flash) plays first;
+    // as the flash ends, where the top menu's text would come in, the Game Collection opens instead.
+    void startIntro() { introTicks = 0; }
+    // PS2 Mode entered again: back to top.xml, so its start-up plays once more.
+    void replayIntro(Engine& e);
+    void tick(Engine& e);
+    bool inIntro() const { return introTicks >= 0; }
+    static constexpr int kIntroEnd = 182;     // ticks from top.xml's start (the top menu's text is at 184)
+    int introTicks = -1;
+    // Inertia for the covers: Left or Right pressed again and again (a held pad's repeats) runs the
+    // scroll's timer faster the longer it goes on, so a long Collection goes by quickly; it eases back
+    // as soon as the presses stop.
+    static constexpr int kRepeatGap = 12;     // ticks between presses that still count as one hold
+    static constexpr int kRampTicks = 90;     // held this long: the fastest
+    static constexpr float kMaxBoost = 4;
+    uint32_t heldDir = 0;
+    int ticks = 0, lastDirTick = -1000, holdTicks = 0;
+    float boost = 1;
     int pendingCircle = 0;                    // frames of an injected Circle press still to send
     uint32_t prevPad = 0;                     // last tick's bits, so a held Triangle acts once
 };

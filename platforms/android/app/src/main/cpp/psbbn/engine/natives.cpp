@@ -242,7 +242,10 @@ NATIVE(LookAt) {
         q = quatMul(pq, q);
     }
     o->quat = quatNormalize(q);
-    o->mirrorX = true;
+    // A camera aimed this way sees the world mirrored, as bn's does (the Collection's covers read
+    // correctly only so). Another object keeps a proper orientation: top.xml aims its ring logo at the
+    // scene with the camera aimed back at it, and the logo reads correctly in PSBBN.
+    o->mirrorX = o->type == ObjType::Camera;
     cancelAnim(o, K("ANMR"));
     return 0;
 }
@@ -459,7 +462,9 @@ NATIVE(AnimDoTimer) {
     Object* o = c.obj(1); if (!o) return 0;
     Animation* a = findAnim(o, animKind(c.i(2)));
     if (!a) return fToCell(1);
-    return fToCell(a->step(Animation::kFrame * c.f(3)));
+    float boost = o->win && o->win->mode == 0 ? c.e.timerBoost : 1.0f;
+    Animation::finishEps = boost > 1.01f ? 0.04f : 0.0f;
+    return fToCell(a->step(Animation::kFrame * c.f(3) * boost));
 }
 // bn AnimMod*: retarget the running animation, or set the value directly when none is running.
 NATIVE(AnimModMove) { Object* o = c.obj(1); if (!o) return 0; vec4 v(c.f(2), c.f(3), c.f(4), 1); if (Animation* a = findAnim(o, K("ANMP"))) a->to = v; else setPosIn(o, v, nullptr); return 0; }
@@ -571,7 +576,12 @@ NATIVE(SetPubVar) {
 }
 
 // ================= system =================
-NATIVE(FrameRate) { return 60; }
+// Menus count their waits in frames (ms * FrameRate / 1000): while the frontend speeds the main window up
+// (inertia on the covers), its scripts are told of a slower rate so those waits shorten to match.
+NATIVE(FrameRate) {
+    bool main = c.self() && c.self()->win && c.self()->win->mode == 0;
+    return main && c.e.timerBoost > 1.01f ? (cell)std::lround(60 / c.e.timerBoost) : 60;
+}
 NATIVE(tickcount) { return (cell)(c.e.time * 1000); }
 NATIVE(time) { return (cell)::time(nullptr); }
 NATIVE(random) { int r = c.e.bnRand(); return c.i(1) > 0 ? r % c.i(1) : r; }

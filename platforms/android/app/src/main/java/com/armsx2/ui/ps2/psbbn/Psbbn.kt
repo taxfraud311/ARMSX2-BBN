@@ -63,6 +63,7 @@ internal object PsbbnNative {
         .onFailure { Log.w(PsbbnFrontend.TAG, "libpsbbn", it) }.isSuccess
 
     @JvmStatic external fun start(root: String): Boolean
+    @JvmStatic external fun replayIntro()
     @JvmStatic external fun setGames(ids: Array<String>, titles: Array<String>, covers: Array<String>, played: LongArray)
     @JvmStatic external fun surfaceCreated()
     @JvmStatic external fun frame(w: Int, h: Int)
@@ -119,6 +120,9 @@ object PsbbnFrontend {
 
     /** The PS2 Mode session ([Ps2Mode.bootCount]) whose boot has finished: the Collection shows after it. */
     val bootedSession = mutableIntStateOf(-1)
+
+    /** The PS2 Mode session PSBBN's start-up last played for (the engine plays it when it starts). */
+    private var introSession = -1
 
     /** The Collection is on the screen and takes the pad (read by Ps2View's thread, which then rests). */
     @Volatile var covering = false
@@ -262,6 +266,12 @@ object PsbbnFrontend {
         // Back from the Browser or System Configuration: the engine is told, and its clock starts again from now.
         LaunchedEffect(showing) {
             if (showing) {
+                // Each time PS2 Mode is entered PSBBN starts as it does on the console, with its start-up.
+                val session = bootedSession.intValue
+                if (introSession != session) {
+                    if (introSession != -1) PsbbnNative.replayIntro()
+                    introSession = session
+                }
                 PsbbnNative.returned()
                 // The Collection has music of its own (PSBBN's, through PS2 Mode's player), back from a game too.
                 com.armsx2.ui.ps2.Ps2Music.play(com.armsx2.ui.ps2.Ps2Music.Theme.MENU)

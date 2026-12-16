@@ -227,6 +227,7 @@ public:
     std::map<int, int> systemParams;
     std::map<int, std::string> systemParamStr;
     bool traceNatives = false;
+    float timerBoost = 1;   // how fast the main window's animations run: the frontend raises it while the covers are scrolled
     std::set<std::string> unimplementedSeen;
 
     // objects
@@ -309,6 +310,7 @@ struct Animation {
     float k = 1;                // exponent: share of the remaining distance covered per frame
     float acc = 0;              // exponent: time not yet stepped, in seconds
     static constexpr float kFrame = 1.0f / 60;   // bn steps its animations once per 60 Hz frame
+    static float finishEps;     // an exponent ends this close to 1 (0: at 1 exactly, as bn does)
     void init(float durMs, float delayMs, int func);
     float step(float dt);       // advance the timer (bn Animation::DoTimer); returns the value
     bool hermite = false, euler = false;

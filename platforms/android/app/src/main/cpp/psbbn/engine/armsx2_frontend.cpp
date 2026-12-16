@@ -1,5 +1,6 @@
 #include "armsx2_frontend.h"
 #include "log.h"
+#include <algorithm>
 
 namespace bn {
 
@@ -52,7 +53,63 @@ void Armsx2Frontend::install(Engine& e) {
     };
 }
 
+void Armsx2Frontend::tick(Engine& e) {
+    if (introTicks < 0) return;
+    if (++introTicks >= kIntroEnd) {
+        introTicks = -1;
+        e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
+    }
+}
+
+void Armsx2Frontend::replayIntro(Engine& e) {
+    // As bn starts: every window goes, and bg, top and fg open afresh (top.xml opened over the Collection
+    // would come back to its menu instead).
+    for (auto& w : e.windows) w->closing = true;
+    e.variables.clear(); // top.xml keeps its place in aval values: without them it starts from the beginning
+    e.pendingNav.push_back({"file:/opt0/bn/script/common/bg.xml", "", 1});
+    e.pendingNav.push_back({"file:/opt0/bn/script/top.xml", "", 0});
+    e.pendingNav.push_back({"file:/opt0/bn/script/system/fg.xml", "", 2});
+    startIntro();
+}
+
+void Armsx2Frontend::adjustDraw(Engine& e, std::vector<DrawItem>& items) {
+    int browserTex = 0;
+    for (auto& d : items) {
+        if (!d.tex) continue;
+        if (d.tex != browserTex) {
+            Texture* t = e.texture(d.tex);
+            if (!t || t->source.compare(0, 7, "string:") != 0) continue;
+            size_t a = t->source.find_first_not_of(' ', 7), b = t->source.find_last_not_of(' ');
+            if (a == std::string::npos || t->source.compare(a, b + 1 - a, "Browser") != 0) continue;
+            browserTex = d.tex;
+        }
+        // The row's text and its shadow: full strength when the menu has focus (alpha .99, shadow .37),
+        // half when the covers do (.5, .19). How far it has gone grey decides how much more it fades.
+        bool shadow = d.color[0] < 0.01f && d.color[1] < 0.01f && d.color[2] < 0.01f;
+        float full = shadow ? 0.37f : 0.99f, grey = shadow ? 0.19f : 0.5f;
+        float t = std::clamp((full - d.color[3]) / (full - grey), 0.0f, 1.0f);
+        d.color[3] *= 1 - 0.65f * t;
+    }
+}
+
 uint32_t Armsx2Frontend::filterPad(Engine& e, uint32_t pressed) {
+    ticks++;
+    if (inIntro()) { prevPad = 0; return 0; }     // nothing to press yet
+    uint32_t dir = pressed & (PAD_LEFT | PAD_RIGHT);
+    if (dir) {
+        if (dir == heldDir && ticks - lastDirTick <= kRepeatGap) holdTicks += ticks - lastDirTick;
+        else holdTicks = 0;
+        heldDir = dir;
+        lastDirTick = ticks;
+    } else if (ticks - lastDirTick > kRepeatGap) {
+        heldDir = 0;
+        holdTicks = 0;
+    }
+    float target = 1 + (kMaxBoost - 1) * std::min(1.0f, float(holdTicks) / kRampTicks);
+    // Up with the hold, and back down within a few frames once it ends, so the last cover settles at
+    // PSBBN's own pace.
+    boost = target > boost ? target : boost + (target - boost) * 0.25f;
+    e.timerBoost = inCollection(e) ? boost : 1;
     if (pendingCircle > 0) {
         pendingCircle--;
         pressed |= PAD_CIRCLE;

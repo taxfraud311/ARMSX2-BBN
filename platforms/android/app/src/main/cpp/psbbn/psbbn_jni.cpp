@@ -104,6 +104,7 @@ struct State {
     Gfx g;
     uint32_t latched = 0;
     double last = 0;
+    double carry = 0;   // ticks owed, in fractions of a 60 Hz frame
     std::vector<GameEntry> pendingGames; bool gamesPending = false;
 };
 State* S = nullptr;
@@ -171,6 +172,7 @@ void draw(int w, int h) {
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     std::vector<DrawItem> items;
     S->e.buildDrawList(items, vw, vh);
+    S->front.adjustDraw(S->e, items);
     glUseProgram(g.prog);
     glBindVertexArray(g.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
@@ -258,8 +260,9 @@ JNIEXPORT jboolean JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_start(JNIEnv
     S->e.openWindow("file:/opt0/bn/script/common/bg.xml", 1);
     if (!S->e.openWindow("file:/opt0/bn/script/top.xml", 0)) { LOGE("PSBBN: no top.xml under %s", root.c_str()); S->failed = true; return JNI_FALSE; }
     S->e.openWindow("file:/opt0/bn/script/system/fg.xml", 2);
-    // Straight into the Game Collection: PS2 Mode is a games frontend (Circle still reaches the top menu).
-    S->e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
+    // PSBBN's start-up (top.xml), then the Game Collection: PS2 Mode is a games frontend (Circle still
+    // reaches the top menu).
+    S->front.startIntro();
     S->started = true;
     S->last = now();
     return JNI_TRUE;
@@ -314,12 +317,16 @@ JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_frame(JNIEnv*, j
         }
         double t = now(), dt = t - S->last;
         if (dt > 0.25) dt = 0.25;
-        int steps = (int)(dt * 60 + 0.5);
-        if (steps < 1) steps = 1;
+        // bn ticks at 60 Hz: on a faster display (the RP6's 120 Hz) some frames only redraw, and the
+        // time left over carries to the next frame.
+        S->carry += dt * 60;
+        int steps = (int)S->carry;
+        S->carry -= steps;
         S->last = t;
         for (int i = 0; i < steps; i++) {
             S->e.pad.buttons = S->front.filterPad(S->e, S->latched); // a press is held for one tick
             S->latched = 0;
+            S->front.tick(S->e);
             S->e.tick(1.0 / 60);
         }
     }
@@ -333,6 +340,15 @@ JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_press(JNIEnv*, j
 }
 
 // Back from one of PS2 Mode's screens (the Browser, System Configuration).
+// PS2 Mode entered again: PSBBN starts over, its start-up and all.
+JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_replayIntro(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(S->mu);
+    if (!S->started) return;
+    S->launched = false;
+    S->front.replayIntro(S->e);
+    S->last = now();
+}
+
 JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_returned(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(S->mu);
     S->front.returnFromScreen(S->e);

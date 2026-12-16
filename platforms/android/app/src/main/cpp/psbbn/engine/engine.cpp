@@ -78,6 +78,8 @@ static float exponentStep(const Animation& a, float u) {
     return a.value + (1 - a.value) * s;
 }
 
+float Animation::finishEps = 0;
+
 float Animation::step(float dt) {
     if (state) return value;
     t += dt;
@@ -90,7 +92,7 @@ float Animation::step(float dt) {
             acc -= kFrame;
             float u = std::max(0.0f, local - acc) / duration;
             value = exponentStep(*this, u);
-            if (value >= 1) { value = 1; state = 1; }
+            if (value >= 1 - finishEps) { value = 1; state = 1; }
         }
         return value;
     }
@@ -565,7 +567,15 @@ int Engine::builtinTexture(int n) {
 }
 
 void Engine::tickObject(Object* o, double dt) {
-    for (auto& a : o->anims) a->apply(o, (float)dt);
+    const float rate = o->win && o->win->mode == 0 ? timerBoost : 1.0f;
+    // Sped up, an exponent's last fraction of a pixel is not waited out.
+    Animation::finishEps = rate > 1.01f ? 0.04f : 0.0f;
+    for (auto& a : o->anims) {
+        // A cover takes its image only once its fade is over, and every step of a fast scroll starts the
+        // fades again: then they finish at once, or the covers would go by blank.
+        float k = a->kind == K("ANMC") && rate > 1.5f ? 1000.0f : rate;
+        a->apply(o, (float)dt * k);
+    }
     for (auto& p : o->puffs) { // Cloud::UpdatePosition (per 60 Hz frame), wrapped in the box; white puffs move 2x
         float m = p.white ? 2.0f : 1.0f;
         p.pos.x += p.vel.x * m; p.pos.y += p.vel.y * m;
@@ -844,24 +854,38 @@ void Engine::buildDrawList(std::vector<DrawItem>& out, int viewW, int viewH) {
             Object* cam = root == w->scene ? w->camera : w->camera2d;
             size_t start = out.size();
             for (Object* c : root->children) collect(c, viewProj(cam), out, w->alpha);
-            if (root == w->scene2d && widen > 1.01f) {
+            if (widen > 1.01f) {
                 // Bands drawn the console's full width (the header, the rules above the button hints, a
-                // full-screen image) are stretched to the wider screen's edges; everything else keeps
-                // its place and shape.
+                // full-screen image) are stretched to the wider screen's edges.
+                // The rest of the page (bg.xml's sky aside, which the wider projection already fills)
+                // is spread over more of the screen: what lies between the header and the button hints
+                // is enlarged by `grow` about the screen's centre, and what sits in those bars keeps its
+                // size but moves out by as much, so the bars' text stays in line with the page.
                 const float edge = 0.98f / widen;
+                const float grow = std::min(1 + 0.45f * (widen - 1), 0.92f * widen);
+                const bool page = w->mode != 1;
                 for (size_t i = start; i < out.size(); i++) {
                     DrawItem& d = out[i];
-                    float lo = 1e9f, hi = -1e9f;
+                    float lo = 1e9f, hi = -1e9f, ylo = 1e9f, yhi = -1e9f;
                     bool ok = true;
                     for (int k = 0; k < 4; k++) {
                         vec4 c = d.mvp.apply(vec4(d.verts[k][0], d.verts[k][1], d.verts[k][2], 1));
                         if (c.w <= 0.001f) { ok = false; break; }
                         lo = std::min(lo, c.x / c.w); hi = std::max(hi, c.x / c.w);
+                        ylo = std::min(ylo, c.y / c.w); yhi = std::max(yhi, c.y / c.w);
                     }
-                    if (!ok) continue;
-                    if (lo <= -edge && hi >= edge) d.mvp = mat4::scale(widen, 1, 1) * d.mvp;
-                    // Parked just past the console's screen (a rule at x = 640), never seen on a TV.
-                    else if (lo >= edge || hi <= -edge) d.color[3] = 0;
+                    if (root == w->scene2d && ok) {
+                        if (lo <= -edge && hi >= edge) { d.mvp = mat4::scale(widen, 1, 1) * d.mvp; continue; }
+                        // Parked just past the console's screen (a rule at x = 640), never seen on a TV.
+                        if (lo >= edge || hi <= -edge) { d.color[3] = 0; continue; }
+                    }
+                    if (!page) continue;
+                    if (root == w->scene2d && ok && (ylo >= 0.70f || yhi <= -0.70f)) {
+                        float cx = (lo + hi) / 2;
+                        d.mvp = mat4::translate(cx * (grow - 1), 0, 0) * d.mvp;
+                    } else {
+                        d.mvp = mat4::scale(grow, grow, 1) * d.mvp;
+                    }
                 }
                 out.erase(std::remove_if(out.begin() + start, out.end(), [](const DrawItem& d) { return d.color[3] <= 0; }), out.end());
             }
