@@ -40,6 +40,14 @@ struct Armsx2Frontend {
     static constexpr int kTopAt = kBgAt + kBgFade + 39; // top.xml: its logo shows ~27 ticks on, 1.1 s after the nebula
     static constexpr int kIntroEnd = kTopAt + 182; // the top menu's text would come in at 186
     int introTicks = -1;
+    // The last game in focus in the Collection (its library path), kept in stateFile across launches;
+    // the start-up opens the covers on it.
+    std::string stateFile;
+    std::string lastGame;
+    std::string seenUri;
+    void loadLastGame();
+    void noteFocus(Engine& e);
+    int coverIndexOf(Engine& e, const std::string& path);
     // Inertia for the covers: Left or Right pressed again and again (a held pad's repeats) runs the
     // scroll's timer faster the longer it goes on, so a long Collection goes by quickly; it eases back
     // as soon as the presses stop.

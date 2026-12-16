@@ -1,6 +1,7 @@
 #include "armsx2_frontend.h"
 #include "log.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace bn {
 
@@ -55,6 +56,8 @@ void Armsx2Frontend::install(Engine& e) {
 
 void Armsx2Frontend::startIntro(Engine& e) {
     for (auto& w : e.windows) w->closing = true;
+    e.focusedGameUri.clear();
+    seenUri.clear();
     e.variables.clear();
     e.pendingNav.clear();
     introTicks = 0;
@@ -75,9 +78,10 @@ void Armsx2Frontend::tick(Engine& e) {
         e.pendingNav.push_back({"file:/opt0/bn/script/top.xml", "", 0});
     } else if (introTicks == kIntroEnd) {
         // Open in the covers, ready to scroll: the state PSBBN saves when it launches a game, so that
-        // game.xml comes back to the cover the player left (mode 0, cover number). Cover 0 here.
+        // game.xml comes back to the cover the player left (mode 0, cover number). Here, the cover of
+        // the last game in focus, from the last session.
         e.variables["GameAlbumMode"] = "0";
-        e.variables["GameAlbumCurNo"] = "0";
+        e.variables["GameAlbumCurNo"] = std::to_string(coverIndexOf(e, lastGame));
         e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
         introTicks = -1;
         e.bgFade = 1;
@@ -119,8 +123,49 @@ void Armsx2Frontend::adjustDraw(Engine& e, std::vector<DrawItem>& items) {
     }
 }
 
+void Armsx2Frontend::loadLastGame() {
+    if (stateFile.empty()) return;
+    if (FILE* f = fopen(stateFile.c_str(), "rb")) {
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        lastGame.assign(buf, n);
+        while (!lastGame.empty() && (lastGame.back() == '\n' || lastGame.back() == '\r')) lastGame.pop_back();
+    }
+}
+
+void Armsx2Frontend::noteFocus(Engine& e) {
+    if (e.focusedGameUri == seenUri) return;
+    seenUri = e.focusedGameUri;
+    const GameEntry* g = e.gameByUri(seenUri);
+    if (!g || g->path == lastGame) return;
+    lastGame = g->path;
+    if (stateFile.empty()) return;
+    std::string tmp = stateFile + ".tmp";
+    if (FILE* f = fopen(tmp.c_str(), "wb")) {
+        fwrite(lastGame.data(), 1, lastGame.size(), f);
+        fclose(f);
+        rename(tmp.c_str(), stateFile.c_str());
+    }
+}
+
+int Armsx2Frontend::coverIndexOf(Engine& e, const std::string& path) {
+    // The covers' order is game.xml's own query; the game is found by its path, so adding or removing
+    // games does not move the focus to another one. Cover 0 if it is gone.
+    if (path.empty()) return 0;
+    const GameEntry* g = nullptr;
+    for (auto& x : e.library) if (x.path == path) g = &x;
+    if (!g) return 0;
+    std::vector<std::vector<std::string>> rows;
+    e.execSql("select * from sce_game where content_attr = 0 order by install_date desc", rows);
+    for (size_t i = 0; i < rows.size(); i++)
+        if (rows[i].size() == 31 && rows[i][14] == g->uri) return (int)i;
+    return 0;
+}
+
 uint32_t Armsx2Frontend::filterPad(Engine& e, uint32_t pressed) {
     ticks++;
+    noteFocus(e);
     if (inIntro()) { prevPad = 0; return 0; }     // nothing to press yet
     uint32_t dir = pressed & (PAD_LEFT | PAD_RIGHT);
     if (dir) {

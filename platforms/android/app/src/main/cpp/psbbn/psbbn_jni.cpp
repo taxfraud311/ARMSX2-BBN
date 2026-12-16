@@ -231,6 +231,14 @@ JNIEXPORT jboolean JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_start(JNIEnv
     S->front.openBrowser = [] { callVoid("openBrowser"); };
     S->front.openSystemConfig = [] { callVoid("openSystemConfig"); };
     S->front.install(S->e);
+    // The last game in focus, beside the PSBBN folder (an import replaces that folder).
+    {
+        std::string dir = root;
+        while (!dir.empty() && dir.back() == '/') dir.pop_back();
+        size_t slash = dir.find_last_of('/');
+        S->front.stateFile = (slash == std::string::npos ? dir : dir.substr(0, slash)) + "/psbbn-last-game.txt";
+        S->front.loadLastGame();
+    }
     S->e.platform.systemCommand = [](const std::string& c, const std::vector<std::string>& a) {
         LOGI("SystemCommand %s (%zu args)", c.c_str(), a.size());
     };

@@ -916,6 +916,9 @@ NATIVE(datGetData) {
     int row = c.i(1), col = c.i(2);
     if (row < 0 || row >= (int)r.size() || col < 0 || col > (int)r[row].size()) return -1;
     std::string v = col == 0 ? std::to_string(row) : r[row][col - 1];
+    // game.xml's main script reads the title (column 4) of the game it brings into focus: note which.
+    if (col == 4 && r[row].size() == 31 && c.s.id == "main" && c.s.win && c.s.win->name == "game.xml")
+        c.e.focusedGameUri = r[row][14];
     if (c.argc() >= 3) c.setStr(3, v, c.argc() >= 4 ? c.i(4) : 256);
     return 0;
 }
