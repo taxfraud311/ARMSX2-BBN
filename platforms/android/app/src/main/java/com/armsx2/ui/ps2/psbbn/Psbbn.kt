@@ -4,7 +4,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
-import android.opengl.GLSurfaceView
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES30
+import android.view.Choreographer
+import android.view.TextureView
+import java.util.concurrent.locks.LockSupport
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -37,8 +45,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
 
 /**
  * The PSBBN engine (libpsbbn): the Game Collection of the PlayStation BB Navigator, run from the
@@ -251,32 +257,26 @@ object PsbbnFrontend {
     }
 }
 
-/** The engine's frames: a GLES 3 surface the engine draws into, 60 times a second. */
-internal class PsbbnView(context: Context) : GLSurfaceView(context) {
+/**
+ * The engine's frames, drawn by a GL thread of its own into a TextureView on each display refresh.
+ * A TextureView is part of the window, as PS2 Mode's own scene is: a SurfaceView (GLSurfaceView) was
+ * never given its surface over PS2 Mode on the Retroid Pocket 6, and the Collection stayed black.
+ */
+internal class PsbbnView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+    private var thread: RenderThread? = null
     private var observed: Lifecycle? = null
+    private var resumed = true
     private val observer = LifecycleEventObserver { _, e ->
         when (e) {
-            Lifecycle.Event.ON_PAUSE -> { Log.d("Psbbn", "view pause"); onPause() }
-            Lifecycle.Event.ON_RESUME -> { Log.d("Psbbn", "view resume"); onResume() }
+            Lifecycle.Event.ON_PAUSE -> { Log.d("Psbbn", "view pause"); resumed = false; update() }
+            Lifecycle.Event.ON_RESUME -> { Log.d("Psbbn", "view resume"); resumed = true; update() }
             else -> {}
         }
     }
 
     init {
-        // Above PS2 Mode's own TextureView (part of the window): a SurfaceView is behind the window otherwise.
-        setZOrderMediaOverlay(true)
-        setEGLContextClientVersion(3)
-        setEGLConfigChooser(8, 8, 8, 8, 0, 0)
-        preserveEGLContextOnPause = false
-        setRenderer(object : Renderer {
-            private var w = 0
-            private var h = 0
-            private var drawn = 0
-            override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) { Log.d("Psbbn", "surface created"); PsbbnNative.surfaceCreated() }
-            override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) { Log.d("Psbbn", "surface ${width}x$height"); w = width; h = height }
-            override fun onDrawFrame(gl: GL10?) { if (drawn++ == 0) Log.d("Psbbn", "first frame"); PsbbnNative.frame(w, h) }
-        })
-        renderMode = RENDERMODE_CONTINUOUSLY
+        surfaceTextureListener = this
+        isOpaque = true
     }
 
     fun observe(lifecycle: Lifecycle) {
@@ -286,9 +286,119 @@ internal class PsbbnView(context: Context) : GLSurfaceView(context) {
         lifecycle.addObserver(observer)
     }
 
+    private fun running() = resumed && windowVisibility == VISIBLE
+
+    private fun update() {
+        thread?.paused = !running()
+        vsyncOn(running() && thread != null)
+    }
+
+    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+        Log.d("Psbbn", "surface ${w}x$h")
+        thread = RenderThread(st, w, h).also { it.paused = !running(); it.start() }
+        update()
+    }
+
+    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { thread?.resize(w, h) }
+
+    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        vsyncOn(false)
+        thread?.finish(); thread = null
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        update()
+    }
+
     override fun onDetachedFromWindow() {
         observed?.removeObserver(observer)
         observed = null
+        vsyncOn(false)
         super.onDetachedFromWindow()
+    }
+
+    /** The display's refresh, passed to the GL thread, which draws a frame on each. */
+    private val beat = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!beating) return
+            thread?.vsync()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+    private var beating = false
+
+    private fun vsyncOn(on: Boolean) {
+        if (on == beating) return
+        beating = on
+        if (on) Choreographer.getInstance().postFrameCallback(beat) else Choreographer.getInstance().removeFrameCallback(beat)
+    }
+
+    private class RenderThread(private val st: SurfaceTexture, @Volatile private var w: Int, @Volatile private var h: Int) : Thread("psbbn-gl") {
+        @Volatile private var running = true
+        @Volatile var paused = false
+            set(v) { field = v; LockSupport.unpark(this) }
+        @Volatile private var beats = 0L
+        private var drawn = 0L
+
+        private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var ctx: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+        fun resize(nw: Int, nh: Int) { w = nw; h = nh }
+        fun vsync() { beats++; LockSupport.unpark(this) }
+        fun finish() { running = false; LockSupport.unpark(this); runCatching { join(500) } }
+
+        override fun run() {
+            if (!initEgl()) { Log.w("Psbbn", "EGL init failed"); teardown(); return }
+            PsbbnNative.surfaceCreated()
+            var frames = 0
+            while (running) {
+                if (paused || beats == drawn) {
+                    // No beat yet (or paused): wait, but never longer than a frame and a bit.
+                    LockSupport.parkNanos(this, 20_000_000L)
+                    if (paused || (beats == drawn && running)) continue
+                }
+                drawn = beats
+                PsbbnNative.frame(w, h)
+                if (frames++ == 0) Log.d("Psbbn", "first frame")
+                if (!EGL14.eglSwapBuffers(display, surface)) { Log.w("Psbbn", "swap failed"); break }
+            }
+            teardown()
+        }
+
+        private fun initEgl(): Boolean {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (display == EGL14.EGL_NO_DISPLAY) return false
+            val ver = IntArray(2)
+            if (!EGL14.eglInitialize(display, ver, 0, ver, 1)) return false
+            val attribs = intArrayOf(
+                EGL14.EGL_RENDERABLE_TYPE, 0x40, // EGL_OPENGL_ES3_BIT
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_NONE,
+            )
+            val cfg = arrayOfNulls<android.opengl.EGLConfig>(1); val num = IntArray(1)
+            if (!EGL14.eglChooseConfig(display, attribs, 0, cfg, 0, 1, num, 0) || num[0] == 0) return false
+            ctx = EGL14.eglCreateContext(display, cfg[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
+            if (ctx == EGL14.EGL_NO_CONTEXT) return false
+            surface = EGL14.eglCreateWindowSurface(display, cfg[0], st, intArrayOf(EGL14.EGL_NONE), 0)
+            if (surface == EGL14.EGL_NO_SURFACE) return false
+            return EGL14.eglMakeCurrent(display, surface, surface, ctx)
+        }
+
+        private fun teardown() {
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                runCatching { GLES30.glFinish() }
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, ctx)
+                // The display stays: PS2 Mode's scene and the rest of the app share it.
+                EGL14.eglReleaseThread()
+            }
+            display = EGL14.EGL_NO_DISPLAY; ctx = EGL14.EGL_NO_CONTEXT; surface = EGL14.EGL_NO_SURFACE
+        }
     }
 }
