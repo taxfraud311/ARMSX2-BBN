@@ -53,26 +53,43 @@ void Armsx2Frontend::install(Engine& e) {
     };
 }
 
-void Armsx2Frontend::tick(Engine& e) {
-    if (introTicks < 0) return;
-    if (++introTicks >= kIntroEnd) {
-        introTicks = -1;
-        e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
-    }
+void Armsx2Frontend::startIntro(Engine& e) {
+    for (auto& w : e.windows) w->closing = true;
+    e.variables.clear();
+    e.pendingNav.clear();
+    introTicks = 0;
 }
 
-void Armsx2Frontend::replayIntro(Engine& e) {
-    // As bn starts: every window goes, and bg, top and fg open afresh (top.xml opened over the Collection
-    // would come back to its menu instead).
-    for (auto& w : e.windows) w->closing = true;
-    e.variables.clear(); // top.xml keeps its place in aval values: without them it starts from the beginning
-    e.pendingNav.push_back({"file:/opt0/bn/script/common/bg.xml", "", 1});
-    e.pendingNav.push_back({"file:/opt0/bn/script/top.xml", "", 0});
-    e.pendingNav.push_back({"file:/opt0/bn/script/system/fg.xml", "", 2});
-    startIntro();
+void Armsx2Frontend::tick(Engine& e) {
+    if (introTicks < 0) return;
+    // Run before the engine's tick: what is queued here opens at the end of it.
+    if (introTicks == kHold) {
+        e.pendingNav.push_back({"file:/opt0/bn/script/common/bg.xml", "", 1});
+        e.pendingNav.push_back({"file:/opt0/bn/script/system/fg.xml", "", 2});
+    } else if (introTicks == kTopAt) {
+        e.pendingNav.push_back({"file:/opt0/bn/script/top.xml", "", 0});
+    } else if (introTicks == kIntroEnd) {
+        e.pendingNav.push_back({"file:/opt0/bn/script/game/game.xml", "", 0});
+        introTicks = -1;
+        return;
+    }
+    introTicks++;
 }
 
 void Armsx2Frontend::adjustDraw(Engine& e, std::vector<DrawItem>& items) {
+    if (holding()) { items.clear(); return; }   // black before the start-up (the old windows still close)
+    if (inIntro() && introTicks < kHold + kFadeUp) {
+        // The header and the clouds come up from black, as the console brings PSBBN up after the HDD OSD.
+        float u = float(introTicks - kHold) / kFadeUp;
+        u = u * u * (3 - 2 * u);
+        DrawItem veil{};
+        veil.mvp = mat4::identity();
+        veil.tex = 0;
+        veil.color[0] = veil.color[1] = veil.color[2] = 0; veil.color[3] = 1 - u;
+        const float v[4][3] = {{-1, 1, 0}, {1, 1, 0}, {-1, -1, 0}, {1, -1, 0}};
+        for (int k = 0; k < 4; k++) for (int j = 0; j < 3; j++) veil.verts[k][j] = v[k][j];
+        items.push_back(veil);
+    }
     int browserTex = 0;
     for (auto& d : items) {
         if (!d.tex) continue;

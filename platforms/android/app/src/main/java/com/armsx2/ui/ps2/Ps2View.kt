@@ -719,8 +719,16 @@ internal class Ps2Scene(
         prepare(w, h, scale)
         val f = t * FIELDS
         lastF = f
-        // The boot is over: the PSBBN Collection (when there is one) takes the main menu's place.
-        if (!bootSignalled && menuUp(f)) { bootSignalled = true; com.armsx2.ui.ps2.psbbn.PsbbnFrontend.osdBooted() }
+        // The boot is over: PSBBN (when there is one) takes the main menu's place. It takes over at the
+        // boot's own black, before the menu's orbs come up, and brings itself up from that black, as the
+        // console goes from the HDD OSD to PSBBN; without it, the main menu is up first.
+        val psbbnBoot = com.armsx2.ui.ps2.psbbn.PsbbnFrontend.takesBoot && arriveAt < 0f && leaveAt < 0f
+        if (!bootSignalled && (if (psbbnBoot) f >= ORBS_F else menuUp(f))) {
+            bootSignalled = true
+            com.armsx2.ui.ps2.psbbn.PsbbnFrontend.osdBooted()
+        }
+        // Until PSBBN is on the screen, the black stays: none of the menu's orbs come up under it.
+        val heldBlack = psbbnBoot && f >= ORBS_F && f < MENU_F + 120f
         syncClock(f)
         if (arriveNext) { arriveNext = false; startArrive(f) }
         if (!musicStarted && t >= FOG_IN) {
@@ -736,7 +744,7 @@ internal class Ps2Scene(
         }
 
         val room = sysRoom
-        val onStage = ok && room != null && f >= ORBS_F
+        val onStage = ok && room != null && f >= ORBS_F && !heldBlack
         if (onStage) {
             menuStage(f)
             room!!.draw(f, clockNow(), stage) { fr, cp -> orbs(f, fr, cp) }
@@ -752,6 +760,7 @@ internal class Ps2Scene(
         if (!ok) return
         title(t)
         fade(t)
+        if (heldBlack) return
         if (menuUp(f) || (leaveAt >= 0f && f < leaveAt + LEAVE_TEXT)) menu()
     }
 

@@ -114,12 +114,21 @@ object PsbbnFrontend {
     internal const val TAG = "Psbbn"
     private const val FADE_OUT_MS = 350
     private const val FADE_IN_MS = 500
+    /** When top.xml opens in the start-up (Armsx2Frontend::kTopAt, 96 ticks at 60 Hz). */
+    private const val INTRO_MUSIC_MS = 1600L
 
     /** The engine is running the user's PSBBN files. */
     val ready = mutableStateOf(false)
 
     /** The PS2 Mode session ([Ps2Mode.bootCount]) whose boot has finished: the Collection shows after it. */
     val bootedSession = mutableIntStateOf(-1)
+
+    /**
+     * PSBBN takes over from PS2 Mode's boot at the boot's own black, before the BIOS menu's orbs come
+     * up (read by Ps2View's thread).
+     */
+    @Volatile var takesBoot = false
+        private set
 
     /** The PS2 Mode session PSBBN's start-up last played for (the engine plays it when it starts). */
     private var introSession = -1
@@ -253,7 +262,10 @@ object PsbbnFrontend {
             if (root == null) PsbbnSound.unload() else PsbbnSound.load(context, File(root, "opt0/bn/bn"))
         }
         if (root == null) return
-        LaunchedEffect(root) { ready.value = withContext(Dispatchers.Default) { PsbbnNative.start(root.absolutePath) } }
+        LaunchedEffect(root) {
+            ready.value = withContext(Dispatchers.Default) { PsbbnNative.start(root.absolutePath) }
+            takesBoot = ready.value
+        }
         if (!ready.value) return
         launcher = { game -> home.launch(game) }
         val all = home.state.value.allGames
@@ -261,6 +273,9 @@ object PsbbnFrontend {
         val c = Ps2Ui.controller
         val showing = bootedSession.intValue == Ps2Mode.bootCount.intValue && c.levels.isEmpty() && c.dialog == null &&
             c.options == null && c.editing == null && c.progress == null && !Ps2Ui.panelOpen() && !Ps2InGame.open.value
+        // A new PS2 Mode session: what shows is PSBBN's start-up (read here, before the effects below
+        // note the session as played).
+        val startUp = showing && bootedSession.intValue != introSession
         if (covering != showing) Log.i(TAG, "Collection ${if (showing) "shown" else "hidden"}")
         covering = showing
         // Back from the Browser or System Configuration: the engine is told, and its clock starts again from now.
@@ -273,7 +288,9 @@ object PsbbnFrontend {
                     introSession = session
                 }
                 PsbbnNative.returned()
-                // The Collection has music of its own (PSBBN's, through PS2 Mode's player), back from a game too.
+                // The Collection has music of its own (PSBBN's, through PS2 Mode's player), back from a game
+                // too. In the start-up it begins with top.xml, as bn starts it, once the boot's sound is done.
+                if (startUp) kotlinx.coroutines.delay(INTRO_MUSIC_MS)
                 com.armsx2.ui.ps2.Ps2Music.play(com.armsx2.ui.ps2.Ps2Music.Theme.MENU)
             }
         }
@@ -283,7 +300,12 @@ object PsbbnFrontend {
         // Collection when it is back.
         val shade = remember { Animatable(1f) }
         LaunchedEffect(showing) {
-            if (showing) { shade.snapTo(1f); shade.animateTo(0f, tween(FADE_IN_MS, easing = LinearEasing)) }
+            if (showing) {
+                // A new session's start-up: PS2 Mode's boot has just gone to black and PSBBN comes up
+                // from it. Back from anything else, the Collection fades in.
+                if (startUp) { shade.snapTo(0f); return@LaunchedEffect }
+                shade.snapTo(1f); shade.animateTo(0f, tween(FADE_IN_MS, easing = LinearEasing))
+            }
         }
         val leave = leaving.value
         LaunchedEffect(leave) {

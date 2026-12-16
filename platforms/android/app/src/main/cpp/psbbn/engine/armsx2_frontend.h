@@ -23,14 +23,20 @@ struct Armsx2Frontend {
     // (which leaves the Collection) is greyed further than PSBBN does, so the open row stands out.
     void adjustDraw(Engine& e, std::vector<DrawItem>& items);
     bool inCollection(const Engine& e) const;
-    // PSBBN's own start-up (top.xml: the header, the clouds, the ring logo, the white flash) plays first;
-    // as the flash ends, where the top menu's text would come in, the Game Collection opens instead.
-    void startIntro() { introTicks = 0; }
-    // PS2 Mode entered again: back to top.xml, so its start-up plays once more.
-    void replayIntro(Engine& e);
+    // PSBBN's own start-up, staged as the console shows it after the HDD OSD (reference: "Launch PSBBN",
+    // 1:01-1:07): black, then the header and the clouds come up, then top.xml brings in the ring logo
+    // and the white flash; as the flash ends, where the top menu's text would come in, the Game
+    // Collection opens instead. Each window opens from nothing, as when bn starts: so it plays the same
+    // on every entry into PS2 Mode (top.xml keeps its place in aval values, which are cleared too).
+    void startIntro(Engine& e);
     void tick(Engine& e);
     bool inIntro() const { return introTicks >= 0; }
-    static constexpr int kIntroEnd = 182;     // ticks from top.xml's start (the top menu's text is at 184)
+    // Still black: the engine is not run and nothing is drawn.
+    bool holding() const { return introTicks >= 0 && introTicks < kHold; }
+    static constexpr int kHold = 30;          // ticks of black after the boot's own black
+    static constexpr int kFadeUp = 70;        // ticks the page takes to come up from black
+    static constexpr int kTopAt = kHold + 66; // top.xml opens once the header and the clouds are up
+    static constexpr int kIntroEnd = kTopAt + 182; // the top menu's text would come in at 184
     int introTicks = -1;
     // Inertia for the covers: Left or Right pressed again and again (a held pad's repeats) runs the
     // scroll's timer faster the longer it goes on, so a long Collection goes by quickly; it eases back

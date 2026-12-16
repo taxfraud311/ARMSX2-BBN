@@ -257,12 +257,10 @@ JNIEXPORT jboolean JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_start(JNIEnv
     S->e.fontPaths = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSans.ttf"};
     if (S->gamesPending) { S->e.setGameLibrary(std::move(S->pendingGames)); S->gamesPending = false; }
     if (!S->e.init(root, &S->err)) { LOGE("PSBBN: %s", S->err.c_str()); S->failed = true; return JNI_FALSE; }
-    S->e.openWindow("file:/opt0/bn/script/common/bg.xml", 1);
-    if (!S->e.openWindow("file:/opt0/bn/script/top.xml", 0)) { LOGE("PSBBN: no top.xml under %s", root.c_str()); S->failed = true; return JNI_FALSE; }
-    S->e.openWindow("file:/opt0/bn/script/system/fg.xml", 2);
-    // PSBBN's start-up (top.xml), then the Game Collection: PS2 Mode is a games frontend (Circle still
-    // reaches the top menu).
-    S->front.startIntro();
+    if (!S->e.vfs.exists("file:/opt0/bn/script/top.xml")) { LOGE("PSBBN: no top.xml under %s", root.c_str()); S->failed = true; return JNI_FALSE; }
+    // PSBBN's start-up (the frontend opens bg, fg and top.xml in turn), then the Game Collection: PS2
+    // Mode is a games frontend (Circle still reaches the top menu).
+    S->front.startIntro(S->e);
     S->started = true;
     S->last = now();
     return JNI_TRUE;
@@ -326,8 +324,9 @@ JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_frame(JNIEnv*, j
         for (int i = 0; i < steps; i++) {
             S->e.pad.buttons = S->front.filterPad(S->e, S->latched); // a press is held for one tick
             S->latched = 0;
+            bool hold = S->front.holding();   // the start-up's black: the engine waits
             S->front.tick(S->e);
-            S->e.tick(1.0 / 60);
+            if (!hold) S->e.tick(1.0 / 60);
         }
     }
     draw(w, h);
@@ -345,7 +344,7 @@ JNIEXPORT void JNICALL Java_com_armsx2_ui_ps2_psbbn_PsbbnNative_replayIntro(JNIE
     std::lock_guard<std::mutex> lk(S->mu);
     if (!S->started) return;
     S->launched = false;
-    S->front.replayIntro(S->e);
+    S->front.startIntro(S->e);
     S->last = now();
 }
 
