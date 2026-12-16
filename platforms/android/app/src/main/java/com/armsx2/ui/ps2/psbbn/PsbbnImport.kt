@@ -241,3 +241,24 @@ fun psbbnImportNode(): Ps2Node {
         }
     }
 }
+
+/**
+ * Browser > Settings > "PSBBN music": which music plays under the Collection. Only once PSBBN's files
+ * are imported (the music is read out of them).
+ */
+@androidx.compose.runtime.Composable
+fun psbbnMusicNode(): Ps2Node? {
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    // Looked for again after an import.
+    val gen = PsbbnImport.generation.intValue
+    val root = androidx.compose.runtime.remember(gen) { PsbbnFrontend.assetRoot(context) }
+    if (root == null) return null
+    val labels = listOf("PSBBN menu", "PSBBN track 2", "PSBBN track 3", "PS2 BIOS music")
+    val all = PsbbnSound.Music.values()
+    return Ps2Node.Setting(
+        key = "psbbn.music", title = "PSBBN music",
+        editor = com.armsx2.ui.ps2.Ps2Editor.Choice(labels, { PsbbnSound.music.value.ordinal }) { i -> PsbbnSound.setMusic(all[i]) },
+        value = { labels[PsbbnSound.music.value.ordinal] },
+        description = "The music under the Game Collection: PSBBN's own three tracks, or PS2 Mode's BIOS music. PS2 Mode's music switch and volume apply.",
+    )
+}

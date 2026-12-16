@@ -16,7 +16,15 @@ import java.util.concurrent.locks.LockSupport
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
@@ -103,6 +111,8 @@ internal object PsbbnBridge {
  */
 object PsbbnFrontend {
     internal const val TAG = "Psbbn"
+    private const val FADE_OUT_MS = 350
+    private const val FADE_IN_MS = 500
 
     /** The engine is running the user's PSBBN files. */
     val ready = mutableStateOf(false)
@@ -148,22 +158,34 @@ object PsbbnFrontend {
             Ps2Button.L1 -> 0x0400
             Ps2Button.R1 -> 0x0800
         }
-        PsbbnNative.press(bits)
+        if (leaving.value == null) PsbbnNative.press(bits)
+    }
+
+    /**
+     * What the Collection is fading to black for (the Browser, System Configuration, a game): run once
+     * the screen is black. The Collection takes no presses meanwhile.
+     */
+    internal val leaving = mutableStateOf<(() -> Unit)?>(null)
+
+    private fun leave(action: () -> Unit) {
+        if (leaving.value == null) leaving.value = action
     }
 
     /** The Browser as the main menu opens it, on its memory cards (and the discs beside them). */
-    internal fun openBrowser() {
-        val node = Ps2Ui.controller.roots.getOrNull(0) ?: return
+    internal fun openBrowser() = leave {
+        val node = Ps2Ui.controller.roots.getOrNull(0) ?: return@leave
         Ps2Ui.browserTab = 1
+        // Up from black, as the BIOS menu brings it in (the Collection has just gone to black).
+        Ps2Ui.browserEntry = System.nanoTime()
         Ps2Ui.controller.open(node, false)
     }
 
-    internal fun openSystemConfig() {
-        val node = Ps2Ui.controller.roots.getOrNull(1) ?: return
+    internal fun openSystemConfig() = leave {
+        val node = Ps2Ui.controller.roots.getOrNull(1) ?: return@leave
         Ps2Ui.controller.open(node, false)
     }
 
-    internal fun launch(game: GameInfo) {
+    internal fun launch(game: GameInfo) = leave {
         launcher?.invoke(game) ?: Log.w(TAG, "no launcher for ${game.title}")
     }
 
@@ -246,13 +268,31 @@ object PsbbnFrontend {
             }
         }
         DisposableEffect(Unit) { onDispose { covering = false } }
+        // A fade through black between the Collection and what it opens (and back): the black comes
+        // in before the Browser, System Configuration or a game takes the screen, and lifts off the
+        // Collection when it is back.
+        val shade = remember { Animatable(1f) }
+        LaunchedEffect(showing) {
+            if (showing) { shade.snapTo(1f); shade.animateTo(0f, tween(FADE_IN_MS, easing = LinearEasing)) }
+        }
+        val leave = leaving.value
+        LaunchedEffect(leave) {
+            if (leave != null) {
+                shade.animateTo(1f, tween(FADE_OUT_MS, easing = LinearEasing))
+                leaving.value = null
+                leave()
+            }
+        }
         if (!showing) return
         val lifecycle = LocalLifecycleOwner.current.lifecycle
-        AndroidView(
-            factory = { ctx -> PsbbnView(ctx) },
-            modifier = Modifier,
-        ) { view ->
-            view.observe(lifecycle)
+        Box(Modifier.fillMaxSize()) {
+            AndroidView(
+                factory = { ctx -> PsbbnView(ctx) },
+                modifier = Modifier.fillMaxSize(),
+            ) { view ->
+                view.observe(lifecycle)
+            }
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = shade.value }.background(Color.Black))
         }
     }
 }

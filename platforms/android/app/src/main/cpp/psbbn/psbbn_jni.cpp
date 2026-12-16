@@ -164,11 +164,13 @@ void draw(int w, int h) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!S->started) return;
-    int vh = h, vw = h * 4 / 3;  // the console's 4:3, black at the sides
-    if (vw > w) { vw = w; vh = w * 3 / 4; }
+    // The whole screen: wider than 4:3, the engine opens the view up at the sides (a band across a
+    // narrower screen keeps the console's 4:3).
+    int vw = w, vh = h;
+    if (vw * 3 < vh * 4) { vh = w * 3 / 4; }
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     std::vector<DrawItem> items;
-    S->e.buildDrawList(items, 640, 480);
+    S->e.buildDrawList(items, vw, vh);
     glUseProgram(g.prog);
     glBindVertexArray(g.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g.vbo);

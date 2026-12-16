@@ -44,6 +44,30 @@ object PsbbnSound {
     )
     private const val COLLECTION_MUSIC = 1
 
+    /**
+     * The music played under the Collection: PSBBN's three long loops (sequences 1, 0 and 6; 1 is the
+     * one the top menu starts), or PS2 Mode's own BIOS music. Turned off with PS2 Mode's music switch.
+     */
+    enum class Music(val sequence: Int?) { MENU(COLLECTION_MUSIC), SECOND(0), THIRD(6), BIOS(null) }
+    private const val MUSIC_KEY = "psbbn.music"
+    val music = androidx.compose.runtime.mutableStateOf(
+        runCatching { Music.valueOf(com.armsx2.runtime.MainActivityRuntime.prefs.getString(MUSIC_KEY, null) ?: "") }.getOrDefault(Music.MENU))
+
+    fun setMusic(m: Music) {
+        music.value = m
+        com.armsx2.runtime.MainActivityRuntime.prefs.edit().putString(MUSIC_KEY, m.name).apply()
+        applyMusic()
+    }
+
+    private fun applyMusic() {
+        val d = data ?: return
+        val key = loadedFrom ?: return
+        val seq = music.value.sequence
+        Ps2Music.setOverride(if (seq == null) null else Ps2Music.Source("psbbn:$key:$seq") {
+            Triple(d.musicHd, d.musicBd, d.sequences[seq])
+        })
+    }
+
     private class Data(val musicHd: ByteArray, val musicBd: ByteArray, val seHd: ByteArray, val seBd: ByteArray,
                        val sequences: List<ByteArray>)
 
@@ -66,9 +90,7 @@ object PsbbnSound {
                 return@Thread
             }
             data = d
-            Ps2Music.setOverride(Ps2Music.Source("psbbn:$key:$COLLECTION_MUSIC") {
-                Triple(d.musicHd, d.musicBd, d.sequences[COLLECTION_MUSIC])
-            })
+            applyMusic()
             runCatching { renderEffects(app, d) }.onFailure { Log.w(TAG, "sound effects", it) }
         }, "psbbn-sound").start()
     }

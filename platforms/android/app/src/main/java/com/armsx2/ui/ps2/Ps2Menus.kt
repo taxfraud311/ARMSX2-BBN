@@ -607,6 +607,7 @@ private fun ps2BrowserSettings(home: HomeViewModel, controller: Ps2Controller): 
     val textures = ps2TexturesNode(controller)
     val coversInfo = ps2CoversInfoNode()
     val psbbnImport = com.armsx2.ui.ps2.psbbn.psbbnImportNode()
+    val psbbnMusic = com.armsx2.ui.ps2.psbbn.psbbnMusicNode()
     fun toggle(key: String, title: String, get: () -> Boolean, set: (Boolean) -> Unit) = Ps2Node.Setting(
         key = key, title = title,
         editor = Ps2Editor.Toggle(get, set),
@@ -699,6 +700,7 @@ private fun ps2BrowserSettings(home: HomeViewModel, controller: Ps2Controller): 
         add(Ps2Node.Action("library.rescan", rescan) { home.refresh() })
         // The PSBBN frontend's files (the user's own PSBBN Definitive Project archives).
         add(psbbnImport)
+        psbbnMusic?.let { add(it) }
         add(Ps2Node.Action("memcards", cardsTitle) { Ps2Open.memoryCards(null) })
         add(Ps2Node.Action("states", statesTitle) { Ps2Open.saveStates(null) })
         add(online)

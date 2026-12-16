@@ -830,11 +830,13 @@ void Engine::buildDrawList(std::vector<DrawItem>& out, int viewW, int viewH) {
     for (auto& wp : windows) {
         SceneWindow* w = wp.get();
         if (w->hidden) continue;
-        (void)viewW; (void)viewH;
         // bn cameras look down +z with +y pointing down the screen; GL looks down -z with +y up.
         const mat4 toGL = mat4::scale(1, -1, -1);
+        // The console shows its virtual screen as 4:3; a wider view keeps the height and shows more at
+        // the sides (the vertical field of view stays, the horizontal one opens up).
+        const float widen = viewW > 0 && viewH > 0 ? (float(viewW) / viewH) / (4.0f / 3.0f) : 1.0f;
         auto viewProj = [&](Object* cam) {
-            float aspect = cam->vsW / cam->vsH;
+            float aspect = cam->vsW / cam->vsH * widen;
             float fovy = 2 * atanf((cam->vsH / 2) / cam->vsD);
             return mat4::perspective(fovy, aspect, cam->clipNear, cam->clipFar) * toGL * cam->worldMatrix().inverse();
         };
@@ -842,6 +844,27 @@ void Engine::buildDrawList(std::vector<DrawItem>& out, int viewW, int viewH) {
             Object* cam = root == w->scene ? w->camera : w->camera2d;
             size_t start = out.size();
             for (Object* c : root->children) collect(c, viewProj(cam), out, w->alpha);
+            if (root == w->scene2d && widen > 1.01f) {
+                // Bands drawn the console's full width (the header, the rules above the button hints, a
+                // full-screen image) are stretched to the wider screen's edges; everything else keeps
+                // its place and shape.
+                const float edge = 0.98f / widen;
+                for (size_t i = start; i < out.size(); i++) {
+                    DrawItem& d = out[i];
+                    float lo = 1e9f, hi = -1e9f;
+                    bool ok = true;
+                    for (int k = 0; k < 4; k++) {
+                        vec4 c = d.mvp.apply(vec4(d.verts[k][0], d.verts[k][1], d.verts[k][2], 1));
+                        if (c.w <= 0.001f) { ok = false; break; }
+                        lo = std::min(lo, c.x / c.w); hi = std::max(hi, c.x / c.w);
+                    }
+                    if (!ok) continue;
+                    if (lo <= -edge && hi >= edge) d.mvp = mat4::scale(widen, 1, 1) * d.mvp;
+                    // Parked just past the console's screen (a rule at x = 640), never seen on a TV.
+                    else if (lo >= edge || hi <= -edge) d.color[3] = 0;
+                }
+                out.erase(std::remove_if(out.begin() + start, out.end(), [](const DrawItem& d) { return d.color[3] <= 0; }), out.end());
+            }
             std::stable_sort(out.begin() + start, out.end(), [](const DrawItem& a, const DrawItem& b) { return a.depth > b.depth; });
         }
     }
