@@ -39,7 +39,12 @@ cd platforms/android
 ## Keeping up with ARMSX2
 
 This fork is rebuilt regularly on ARMSX2's latest backend. The `bbn` branch is ARMSX2's master plus
-the BBN changes, which stay inside `platforms/android`, so merges are usually clean:
+the BBN changes, which stay inside `platforms/android`, so merges are usually clean.
+
+The [auto-update workflow](workflows/bbn-auto-update.yml) does this every day: it merges ARMSX2's
+master, builds the legacy and Android 13 APKs and publishes a release, which the app's updater then
+offers. Versions read `<ARMSX2 version>.<YYMMDDHH>`. If a merge conflicts, or changes ARMSX2's own
+workflow files, the run fails without publishing; merge by hand, push, and run the workflow:
 
 ```bash
 platforms/android/tools/update-from-armsx2.sh   # merge ARMSX2's master, then build the APK

@@ -1,0 +1,260 @@
+# ARMSX2-BBN: follow upstream ARMSX2 automatically.
+#
+# Once a day (and on manual dispatch) this:
+#   1. merges ARMSX2/ARMSX2 master into bbn (stops if nothing is new, or if the merge conflicts),
+#   2. builds the legacy (sdk26) and a13 (sdk33) APKs, signed with the same key as every earlier
+#      ARMSX2-BBN build so they install over the existing app,
+#   3. fast-forwards bbn to the merge and publishes a release. The app's updater
+#      (app/src/github/.../update/UpdaterEntry.kt) reads releases/latest and offers it.
+#
+# Versions: <upstream stable X.Y.Z>.<YYMMDDHH UTC>, e.g. 3.0.3.26122109, and versionCode YYMMDDHH.
+# Both only ever grow, and the tag stays all-numeric, which the updater needs.
+#
+# When it stops (a conflict, or a merge that changes .github/workflows, which the Actions token
+# may not push), the run fails and GitHub emails the repo owner. Merge by hand on a computer:
+#   platforms/android/tools/update-from-armsx2.sh
+# then run this workflow manually to publish.
+#
+# Needs the repo secret BBN_DEBUG_KEYSTORE_B64: base64 of the debug.keystore that signed the
+# installs (certificate SHA-256 below). Without it the build refuses to run: a new key would
+# make every update fail to install over the existing app.
+name: ARMSX2-BBN auto-update
+
+on:
+  schedule:
+    - cron: '41 10 * * *'    # daily, after upstream's 08:17 UTC nightly
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and publish even if upstream has nothing new'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bbn-auto-update
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/ARMSX2/ARMSX2.git
+  APP_ID: com.armsx2.psbbn
+  CERT_SHA256: 1cd3e302905671d028d93ce8430236b4117499bf99cf6153c42e784e3835a332
+
+jobs:
+  merge:
+    name: Merge upstream ARMSX2
+    if: ${{ github.repository == 'taxfraud311/ARMSX2-BBN' }}
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.merge.outputs.proceed }}
+      sha: ${{ steps.merge.outputs.sha }}
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bbn
+          fetch-depth: 0
+
+      - id: merge
+        env:
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream master
+          UP=$(git rev-parse --short=10 upstream/master)
+          OLD=$(git merge-base HEAD upstream/master)
+          echo "old_upstream=$OLD" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            if [ "$FORCE" != "true" ]; then
+              echo "bbn already has upstream $UP, nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          elif ! git merge --no-edit -m "Merge ARMSX2 $UP" upstream/master; then
+            {
+              echo "### Merge conflict with ARMSX2 $UP"
+              echo "Nothing was published. Conflicting files:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+              echo
+              echo "Merge by hand with platforms/android/tools/update-from-armsx2.sh, push bbn, then run this workflow."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            git merge --abort; exit 1
+          fi
+          # Builds check out this commit, so it must be on GitHub. A side branch keeps bbn untouched
+          # until the APKs exist.
+          if ! git push -f origin HEAD:refs/heads/bbn-auto; then
+            {
+              echo "### Could not push the merge of ARMSX2 $UP"
+              echo "Usually upstream changed .github/workflows, which the Actions token may not push."
+              echo "Merge by hand with platforms/android/tools/update-from-armsx2.sh, push bbn, then run this workflow."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          # Release notes: what upstream changed since the last merge.
+          {
+            echo "Automatic ARMSX2-BBN build: PSBBN frontend merged with ARMSX2 \`$UP\`."
+            echo
+            echo "**Which APK:** \`a13-armv8.2-sdk33\` for the Retroid Pocket 6 and other Android 13+ devices; \`legacy-armv8.0-sdk26\` for everything else (Android 8+). The in-app updater picks the right one."
+            echo
+            echo "No Sony files are included. Import your own PSBBN files from System Configuration."
+            echo
+            echo "## ARMSX2 changes in this build"
+            git log "$OLD..upstream/master" --no-merges --pretty=format:'%s' \
+              | grep -ivE '^(merge |revert )|^(ci|chore|docs|build|style|test|refactor)(\(|:)|translations|transifex' \
+              | sed 's/^/- /' | head -80 > changes.txt || true
+            if [ -s changes.txt ]; then cat changes.txt; else echo "- No notable ARMSX2 changes."; fi
+            echo
+            echo "Full changelog: https://github.com/ARMSX2/ARMSX2/compare/$(git rev-parse --short=10 "$OLD")...$UP"
+          } > notes.md
+
+      - id: version
+        if: ${{ steps.merge.outputs.proceed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Newest stable upstream release, cut to X.Y.Z so our stamp is always the 4th number.
+          BASE=$(gh release list -R ARMSX2/ARMSX2 --exclude-pre-releases --exclude-drafts -L 50 \
+                   --json tagName --jq '[.[].tagName | ltrimstr("v") | select(test("^[0-9]+[.][0-9]+"))][0]' || true)
+          BASE=$(printf '%s' "${BASE:-3.0.3}" | grep -oE '^[0-9]+(\.[0-9]+){0,2}')
+          while [ "$(printf '%s' "$BASE" | tr -cd . | wc -c)" -lt 2 ]; do BASE="$BASE.0"; done
+          STAMP=$(date -u +%y%m%d%H)
+          echo "version_name=$BASE.$STAMP" >> "$GITHUB_OUTPUT"
+          echo "version_code=$((10#$STAMP))" >> "$GITHUB_OUTPUT"
+          echo "Version $BASE.$STAMP (code $STAMP)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: ${{ steps.merge.outputs.proceed == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  build:
+    name: APK (${{ matrix.target }})
+    needs: merge
+    if: ${{ needs.merge.outputs.proceed == 'true' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: legacy
+            minsdk: 26
+            march: armv8-a
+            march_extra: -moutline-atomics
+            suffix: legacy-armv8.0-sdk26
+          - target: a13
+            minsdk: 33
+            march: armv8.2-a+fp16+dotprod
+            march_extra: ''
+            suffix: a13-armv8.2-sdk33
+    defaults:
+      run:
+        working-directory: platforms/android
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK + CMake
+        run: yes | sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" >/dev/null || true
+
+      - name: Fetch shaderc third-party deps
+        run: python3 app/src/main/cpp/3rdparty/shaderc/utils/git-sync-deps
+
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+
+      # Release builds are signed with the debug keystore (app/build.gradle.kts), which AGP reads
+      # from ~/.android. Without the secret AGP would quietly make a new key, so refuse instead.
+      - name: Install the signing key
+        env:
+          KS_B64: ${{ secrets.BBN_DEBUG_KEYSTORE_B64 }}
+        run: |
+          [ -n "$KS_B64" ] || { echo "::error::BBN_DEBUG_KEYSTORE_B64 secret is not set"; exit 1; }
+          mkdir -p ~/.android
+          printf '%s' "$KS_B64" | base64 -d > ~/.android/debug.keystore
+
+      - name: Build
+        run: |
+          PGO=(-Parmsx2.pgo=none)
+          [ -f pgo/armsx2.profdata ] && PGO=(-Parmsx2.pgo=optimize "-Parmsx2.pgoProfile=$PWD/pgo/armsx2.profdata")
+          EXTRA=()
+          [ -n "${{ matrix.march_extra }}" ] && EXTRA=("-Parmsx2.marchExtra=${{ matrix.march_extra }}")
+          ./gradlew --no-daemon :app:assembleGithubRelease \
+            "${PGO[@]}" "${EXTRA[@]}" \
+            -Parmsx2.applicationId=$APP_ID \
+            -Parmsx2.minSdk=${{ matrix.minsdk }} \
+            "-Parmsx2.march=${{ matrix.march }}" \
+            -Parmsx2.versionName=${{ needs.merge.outputs.version_name }} \
+            -Parmsx2.versionCode=${{ needs.merge.outputs.version_code }}
+
+      - name: Check the APK
+        run: |
+          APK=app/build/outputs/apk/github/release/app-github-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          CERT=$("$BT/apksigner" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
+          [ "$CERT" = "$CERT_SHA256" ] || { echo "::error::signed with $CERT, expected $CERT_SHA256"; exit 1; }
+          "$BT/aapt2" dump badging "$APK" | head -1 | grep -q "name='$APP_ID'" || { echo "::error::wrong package id"; exit 1; }
+          # R8 must keep the PSBBN JNI bridge (proguard-rules.pro), or the frontend crashes on start.
+          unzip -p "$APK" 'classes*.dex' | grep -aq PsbbnBridge || { echo "::error::PsbbnBridge stripped from dex"; exit 1; }
+          mkdir -p out
+          cp "$APK" "out/ARMSX2-BBN-${{ needs.merge.outputs.version_name }}-${{ matrix.suffix }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.target }}
+          path: platforms/android/out/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [merge, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bbn
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Move bbn to the merge
+        run: |
+          git fetch origin bbn-auto
+          git push origin "${{ needs.merge.outputs.sha }}:refs/heads/bbn"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VN: ${{ needs.merge.outputs.version_name }}
+        run: |
+          LEGACY=$(ls dl/apk-legacy/*.apk); A13=$(ls dl/apk-a13/*.apk)
+          {
+            cat dl/notes/notes.md
+            echo
+            echo "## SHA-256"
+            for f in "$LEGACY" "$A13"; do echo "- \`$(basename "$f")\`: \`$(sha256sum "$f" | cut -d' ' -f1)\`"; done
+          } > release.md
+          # Legacy first: old updaters take the first APK asset.
+          gh release create "$VN" "$LEGACY" "$A13" \
+            --target "${{ needs.merge.outputs.sha }}" \
+            --title "ARMSX2-BBN $VN" --notes-file release.md --latest
+          git push origin --delete bbn-auto || true
