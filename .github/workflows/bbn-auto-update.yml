@@ -53,7 +53,7 @@ jobs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: bbn
           fetch-depth: 0
@@ -129,7 +129,7 @@ jobs:
           echo "Version $BASE.$STAMP (code $STAMP)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - if: ${{ steps.merge.outputs.proceed == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: notes
           path: notes.md
@@ -157,7 +157,7 @@ jobs:
       run:
         working-directory: platforms/android
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.merge.outputs.sha }}
           submodules: recursive
@@ -180,15 +180,15 @@ jobs:
       - name: Install Rust Android target
         run: rustup target add aarch64-linux-android
 
-      # Release builds are signed with the debug keystore (app/build.gradle.kts), which AGP reads
-      # from ~/.android. Without the secret AGP would quietly make a new key, so refuse instead.
+      # Every ARMSX2-BBN install is signed with this key, so an update signed with any other key
+      # will not install over it. Gradle signs with whatever debug key the runner has; the APK is
+      # re-signed with this one after the build. No secret, no build.
       - name: Install the signing key
         env:
           KS_B64: ${{ secrets.BBN_DEBUG_KEYSTORE_B64 }}
         run: |
           [ -n "$KS_B64" ] || { echo "::error::BBN_DEBUG_KEYSTORE_B64 secret is not set"; exit 1; }
-          mkdir -p ~/.android
-          printf '%s' "$KS_B64" | base64 -d > ~/.android/debug.keystore
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/bbn.keystore"
 
       - name: Build
         run: |
@@ -204,10 +204,13 @@ jobs:
             -Parmsx2.versionName=${{ needs.merge.outputs.version_name }} \
             -Parmsx2.versionCode=${{ needs.merge.outputs.version_code }}
 
-      - name: Check the APK
+      - name: Sign and check the APK
         run: |
-          APK=app/build/outputs/apk/github/release/app-github-release.apk
+          APK="$RUNNER_TEMP/signed.apk"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/bbn.keystore" --ks-pass pass:android \
+            --ks-key-alias androiddebugkey --key-pass pass:android \
+            --out "$APK" app/build/outputs/apk/github/release/app-github-release.apk
           CERT=$("$BT/apksigner" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
           [ "$CERT" = "$CERT_SHA256" ] || { echo "::error::signed with $CERT, expected $CERT_SHA256"; exit 1; }
           "$BT/aapt2" dump badging "$APK" | head -1 | grep -q "name='$APP_ID'" || { echo "::error::wrong package id"; exit 1; }
@@ -216,7 +219,7 @@ jobs:
           mkdir -p out
           cp "$APK" "out/ARMSX2-BBN-${{ needs.merge.outputs.version_name }}-${{ matrix.suffix }}.apk"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apk-${{ matrix.target }}
           path: platforms/android/out/*.apk
@@ -227,12 +230,12 @@ jobs:
     needs: [merge, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: bbn
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dl
 
