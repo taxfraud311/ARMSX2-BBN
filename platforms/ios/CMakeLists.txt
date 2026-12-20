@@ -12,8 +12,8 @@ if(${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_BINARY_DIR})
 endif()
 
 set(ARMSX2_VERSION_MAJOR 2)
-set(ARMSX2_VERSION_MINOR 6)
-set(ARMSX2_VERSION_PATCH 1)
+set(ARMSX2_VERSION_MINOR 7)
+set(ARMSX2_VERSION_PATCH 0)
 set(ARMSX2_VERSION "${ARMSX2_VERSION_MAJOR}.${ARMSX2_VERSION_MINOR}.${ARMSX2_VERSION_PATCH}")
 set(ARMSX2_BUILD_NUMBER 261)
 
@@ -497,6 +497,48 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 		target_link_libraries(ARMSX2iOS PRIVATE librashader)
 		# The core's define stops at its archives; the bridge's capability query needs its own.
 		target_compile_definitions(ARMSX2iOS PRIVATE ARMSX2_HAS_LIBRASHADER=1)
+	endif()
+
+	# Discord's SDK is proprietary and never in the tree. The app dlopens the MIT ARMSX2Discord.framework and links
+	# neither it nor the SDK; a build without the SDK simply has no Discord.
+	set(ARMSX2_DISCORD_SDK "$ENV{ARMSX2_DISCORD_SDK}" CACHE PATH "Folder holding discord_partner_sdk.xcframework; empty builds without Discord")
+	if(ARMSX2_REAL_DEVICE)
+		set(ARMSX2_DISCORD_SLICE "ios-arm64")
+	else()
+		set(ARMSX2_DISCORD_SLICE "ios-arm64-simulator")
+	endif()
+	set(ARMSX2_DISCORD_FRAMEWORK "${ARMSX2_DISCORD_SDK}/discord_partner_sdk.xcframework/${ARMSX2_DISCORD_SLICE}/discord_partner_sdk.framework")
+	if(ARMSX2_DISCORD_SDK AND NOT ARMSX2_MAC_CATALYST)
+		if(NOT EXISTS "${ARMSX2_DISCORD_FRAMEWORK}")
+			message(FATAL_ERROR "ARMSX2_DISCORD_SDK has no ${ARMSX2_DISCORD_SLICE} slice: ${ARMSX2_DISCORD_FRAMEWORK}")
+		endif()
+		add_library(ARMSX2Discord SHARED Discord/armsx2_discord.cpp Discord/armsx2_discord.h)
+		set_target_properties(ARMSX2Discord PROPERTIES
+			FRAMEWORK TRUE
+			MACOSX_FRAMEWORK_IDENTIFIER "${ARMSX2_BUNDLE_IDENTIFIER}.discord"
+			MACOSX_FRAMEWORK_BUNDLE_VERSION "${ARMSX2_BUILD_NUMBER}"
+			MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${ARMSX2_VERSION}"
+			XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${ARMSX2_BUNDLE_IDENTIFIER}.discord"
+			CXX_STANDARD 20
+			XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+			XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @loader_path/.."
+			XCODE_ATTRIBUTE_SKIP_INSTALL "YES"
+		)
+		target_include_directories(ARMSX2Discord PRIVATE "${ARMSX2_DISCORD_FRAMEWORK}/Headers")
+		target_link_libraries(ARMSX2Discord PRIVATE "${ARMSX2_DISCORD_FRAMEWORK}")
+		add_dependencies(ARMSX2iOS ARMSX2Discord)
+		set_target_properties(ARMSX2iOS PROPERTIES
+			XCODE_EMBED_FRAMEWORKS "ARMSX2Discord;${ARMSX2_DISCORD_FRAMEWORK}"
+			XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY "YES"
+			XCODE_EMBED_FRAMEWORKS_REMOVE_HEADERS_ON_COPY "YES"
+		)
+		# Discord's notices for the open-source parts inside the SDK travel with it.
+		set(ARMSX2_DISCORD_NOTICES "${ARMSX2_DISCORD_SDK}/License-Notices.txt")
+		if(EXISTS "${ARMSX2_DISCORD_NOTICES}")
+			configure_file("${ARMSX2_DISCORD_NOTICES}" "${CMAKE_BINARY_DIR}/Discord-License-Notices.txt" COPYONLY)
+			target_sources(ARMSX2iOS PRIVATE "${CMAKE_BINARY_DIR}/Discord-License-Notices.txt")
+			set_source_files_properties("${CMAKE_BINARY_DIR}/Discord-License-Notices.txt" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+		endif()
 	endif()
 
 	add_custom_target(armsx2_core

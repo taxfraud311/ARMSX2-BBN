@@ -377,9 +377,9 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 
 static void HandleSignal(int)
 {
+	// The CPU thread handles the request at the next input poll or idle wakeup.
+	static_assert(std::atomic<bool>::is_always_lock_free);
 	s_shutdown_requested.store(true, std::memory_order_release);
-	if (VMManager::HasValidVM())
-		VMManager::SetState(VMState::Stopping);
 }
 
 void Pcsx2SDL::InstallSignalHandler()
@@ -1002,6 +1002,7 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 
 bool Host::HasNativeAchievementNotifications() { return false; }
 void Host::OnAchievementNotification(const char*, float, const char*, const char*, const char*) {}
+void Host::OnAchievementIndicatorsChanged() {}
 
 void Host::OnAchievementsRefreshed()
 {
@@ -1100,7 +1101,7 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 	ret->store(EXIT_FAILURE);
 	s_cpu_thread_id.store(std::this_thread::get_id(), std::memory_order_release);
 
-	if (!VMManager::Internal::CPUThreadInitialize())
+	if (!VMManager::Internal::CPUThreadInitialize(/*enable_fast_forward_graphics=*/!s_headless))
 	{
 		Console.Error("CPU thread init failed.");
 		VMManager::Internal::CPUThreadShutdown();
@@ -1231,7 +1232,8 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 	// Tear down in reverse order of setup. MTGS may already have been closed
 	// by VMManager::Shutdown if VMManager opened it; if opened for FSUI
 	// directly it will still be open here.
-	if (VMManager::HasValidVM())
+	// An exit request can leave the loop before its Stopping case runs.
+	if (VMManager::HasValidVM() || VMManager::GetState() == VMState::Stopping)
 		VMManager::Shutdown(false);
 	if (MTGS::IsOpen())
 	{

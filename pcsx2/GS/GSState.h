@@ -883,6 +883,9 @@ public:
 	void Flush(GSFlushReason reason);
 	void FlushDraw(GSFlushReason reason);
 	u32 CalcMask(int exp, int max_exp);
+	/// Tells the field's show where the draw in the vertex buffer goes (GSNoteDraw).
+	void NotePendingDraw();
+	bool HasPendingDraw() const { return m_index->tail > 0; }
 	void FlushPrim();
 	bool TestDrawChanged();
 	__fi void FlushWrite()
@@ -907,7 +910,8 @@ public:
 	/// words, GSTextureCache::MaterialiseHeldPages), for anything that takes local memory as it stands.
 	virtual void MaterialiseHeldLocalMemory() {}
 	virtual void InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) {}
-	virtual void InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) {}
+	/// False if a required upload failed and local memory cannot be consumed.
+	virtual bool InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) { return true; }
 
 	/// True when this renderer's draws clear SCANMSK in the parse environment (the GSC_IRem hook).
 	/// The split front asks the back, and repeats the clear on its own environment.
@@ -931,7 +935,6 @@ public:
 	void ExecDrawRecord(const GSBackQueue::DrawRecord& rec);
 	GSBackQueue::DrawPrivRegs CaptureDrawPrivRegs();
 	void DrawRecordTail(u64 draw_serial);
-	void NoteDisplaySpriteBlit();
 	void SubmitPcrtcSync();
 	void ExecPcrtcSyncRecord(const GSBackQueue::PcrtcSyncRecord& rec);
 
@@ -994,7 +997,7 @@ public:
 	// The back thread, started by the back renderer object's constructor.
 	// VSYNC records are NOT queued: present runs on the MTGS thread after a drain,
 	// so the back thread never touches the GSDevice on present paths (and for SW,
-	// at all). The split engages only for Vulkan and SW renderers — a GL device is
+	// at all). The split engages only for Vulkan, Metal and SW renderers — a GL device is
 	// context-bound to the MTGS thread and HW draws would issue GL calls from the
 	// wrong thread (GSBackThreadPolicy.h).
 	std::thread m_back_thread;

@@ -62,12 +62,16 @@ fun PerformanceTab(state: MutableState<Settings>) {
             field = "autoTune",
         ) { apply(s.copy(emuCore = s.emuCore.copy(autoTune = it))) }
         AutoTuneSection(state)
+        if (InGameOverlay.editingGame) {
+            SettingsDivider()
+            ToggleRow(
+                label = str("perf.dynamicPacing.label"),
+                value = s.cpu.dynamicPacing,
+                description = str("perf.dynamicPacing.description"),
+                field = "dynamicPacing",
+            ) { apply(s.copy(cpu = s.cpu.copy(dynamicPacing = it))) }
+        }
         SettingsDivider()
-        // Prominent latency preset: zero queued GS frames keeps the emulated CPU
-        // from running ahead of presentation, and the Surface requests a matching
-        // high-refresh display mode. Settings scope is supplied by InGameOverlay,
-        // so the same switch naturally supports Global and Game overrides. Off
-        // restores the small, smoother queue and Android's automatic refresh policy.
         ToggleRow(
             label = str("perf.lowLatencyMode.label"),
             value = s.hwFixes.vsyncQueueSize == 0,
@@ -75,10 +79,6 @@ fun PerformanceTab(state: MutableState<Settings>) {
             field = "vsyncQueueSize",
         ) { enabled ->
             apply(s.copy(hwFixes = s.hwFixes.copy(vsyncQueueSize = if (enabled) 0 else 2)))
-            // Apply the scoped Surface frame-rate vote immediately while the
-            // paused in-game overlay is open.
-            com.armsx2.runtime.MainActivityRuntime.surface.value
-                ?.applyFrameRatePreference()
         }
         SettingsDivider()
         // Speedhack profile presets. Equality against s.copy(...) means the
@@ -204,7 +204,8 @@ fun PerformanceTab(state: MutableState<Settings>) {
                 label = str("perf.sustainedPerformance.label"),
                 options = listOf(str("common.off"), str("common.on")),
                 selectedIndex = if (sustained.value) 1 else 0,
-                description = str("perf.sustainedPerformance.description"),
+                description = str("perf.sustainedPerformance.description") +
+                    if (com.armsx2.runtime.AynClocks.capping()) "\n\n" + str("underclock.sustainedNote") else "",
                 onChange = {
                     val on = it == 1
                     sustained.value = on
@@ -402,8 +403,7 @@ fun PerformanceTab(state: MutableState<Settings>) {
         }
         // Frame generation. Its own group above the speedhacks because it is not one: it
         // changes what is PRESENTED, not what is emulated, and it is the only row here that
-        // depends on a file the user has to supply. Github flavour only — the section
-        // returns immediately when BuildConfig.LSFG is false.
+        // depends on a file the user has to supply.
         SettingsDivider()
         com.armsx2.ui.common.LsfgSection(
             enabled = s.graphics.lsfgEnabled,
@@ -413,6 +413,8 @@ fun PerformanceTab(state: MutableState<Settings>) {
             fp16 = s.graphics.lsfgFp16,
             flowScale = s.graphics.lsfgFlowScale,
             targetRate = s.graphics.lsfgTargetRate,
+            model = s.graphics.lsfgModel,
+            onModel = { m -> apply(s.copy(graphics = s.graphics.copy(lsfgModel = m))) },
         ) { on, mult, dll, perf, flow, target, half ->
             apply(s.copy(
                 graphics = s.graphics.copy(

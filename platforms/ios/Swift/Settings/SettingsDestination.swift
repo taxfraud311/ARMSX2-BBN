@@ -33,12 +33,16 @@ struct SettingsDestination: View {
             MemoryCardSettingsView()
         case .storage:
             StorageSettingsView()
+        case .compressGames:
+            CompressGamesView()
         case .diagnostics:
             DiagnosticsView()
         case .settingsPresets:
             SettingsPresetsView()
         case .retroAchievements:
             RetroAchievementsSettingsView()
+        case .discord:
+            DiscordSettingsView()
         case .overlay:
             OverlaySettingsView()
         case .gameController:

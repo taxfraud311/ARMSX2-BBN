@@ -368,6 +368,13 @@ public class NativeApp {
 
 	/** Flips the board's Test switch (the game's test menu). */
 	public static native void arcadeToggleTest();
+	/** The running arcade game's card reader, "" for none (fields in native-lib.cpp's arcadeCardInfo). */
+	public static native String arcadeCardInfo();
+	public static native String arcadeCardList();
+	public static native boolean arcadeCardInsert(int slot, String name);
+	public static native boolean arcadeCardEject(int slot);
+	public static native String arcadeCardCreate(String name, int region);
+	public static native boolean arcadeCardDelete(String name);
 
 	public static native boolean arcadeTestModeOn();
 
@@ -571,10 +578,9 @@ public class NativeApp {
 	public static native boolean gameIniBeginStage(String serial);
 	/** Drop anything staged by {@link #gameIniBeginStage(String)}. */
 	public static native void gameIniClearStage();
-	/** Re-read the running game's INI into the core's game layer after rewriting it, so the
-	 *  commit that follows applies what the file says now. Applies nothing itself. Queued on the
-	 *  CPU thread like {@link #commitSettings()}, ahead of that commit. */
-	public static native void reloadGameSettingsLayer();
+	/** Reload the running game's INI on the CPU thread. Apply a pacing-only change there
+	 *  or leave a full settings change to the following {@link #commitSettings()}. */
+	public static native void reloadGameSettingsLayer(boolean pacingOnly);
 
 	/** What auto-tune changed for a game, one readable line each, then the steps it tried without
 	 *  benefit. Empty when it changed nothing. [serial] names the game: the running one, else the
@@ -1073,10 +1079,7 @@ public class NativeApp {
 
 	public static native void setAspectRatio(int type);
 	public static native void setFmvAspectRatio(int type);
-	public static native void speedhackLimitermode(int value);
-	/** Fast-forward speed multiplier (Turbo scalar, 0.05-10.0). Set before engaging
-	 *  Turbo (speedhackLimitermode(1)); the FF-speed slider uses Unlimited (mode 3) at its top. */
-	public static native void setTurboScalar(float scalar);
+	public static native void speedhackLimitermode(int mode, int turboMultiplier);
 	/** Custom speed / FPS cap as a percent of native (100 = full speed).
 	 *  Applies live to the running VM's frame pacer. */
 	public static native void setNominalSpeed(int percent);
@@ -1211,6 +1214,15 @@ public class NativeApp {
 	 *  lsfgAvailability() re-reads it. The import always writes to the same path, so nothing
 	 *  else can notice. */
 	public static native void lsfgDllChanged();
+
+	/** Whether the Lossless.dll at the path has LSFG 4 (Lossless Scaling 3.3 or later). Reads the
+	 *  whole file: call it off the main thread, once per import. False on the Play build. */
+	public static native boolean lsfgDllHasLsfg4(String dllPath);
+
+	/** Reads and translates every shader in the DLL, as the import check: the shader count in the
+	 *  low 16 bits (0 = no usable shaders), bit 16 set when LSFG 4 is included. Slow: call it off
+	 *  the main thread. 0 on the Play build. */
+	public static native int lsfgInspectDll(String dllPath);
 
 	/** The user switched frame generation back on: forget that it made this GPU fail, so the
 	 *  next device tries it again. Safe to call with no game running. */

@@ -130,6 +130,9 @@ namespace VMManager
 	/// Returns the path of the disc currently running.
 	std::string GetDiscPath();
 
+	/// Returns the data directory from the current arcade game config.
+	std::string GetArcadeGameDataDirectory();
+
 	/// Returns the serial of the disc currently running.
 	std::string GetDiscSerial();
 
@@ -191,6 +194,10 @@ namespace VMManager
 	/// The layer is otherwise only read at boot, so until then it keeps answering with what
 	/// the file said then, both for values and for which settings the database may overwrite.
 	bool ReloadGameSettingsLayer();
+
+	/// CPU thread only. After refreshing the game layer, apply a pacing-only edit
+	/// without reapplying unrelated settings or changing the speed limiter.
+	void ApplyDynamicPacing();
 
 	/// Reloads game patches.
 	void ReloadPatches(bool reload_files, bool reload_enabled_list, bool verbose, bool verbose_if_changed);
@@ -271,11 +278,18 @@ namespace VMManager
 	/// to measure work against.
 	bool IsUsingVSyncForTiming();
 
+	/// While on, the frame limiter stands aside: a libretro frontend runs the game a vsync at a time, at the
+	/// game's own rate, and a second clock would only drift against it. From any thread.
+	void SetPacedByFrontend(bool paced);
+
 	/// Returns the current frame rate of the virtual machine.
 	float GetFrameRate();
 
 	/// Returns the desired vsync mode, depending on the runtime environment.
 	GSVSyncMode GetEffectiveVSyncMode();
+
+	/// Settings sent to the renderer, including temporary speed overrides.
+	Pcsx2Config::GSOptions GetEffectiveGSOptions();
 
 	/// Returns true if presents can be skipped, when running outside of normal speed.
 	bool ShouldAllowPresentThrottle();
@@ -393,7 +407,7 @@ namespace VMManager
 		void SetBlockSystemConsole(bool block);
 
 		/// Initializes common host state, called on the CPU thread.
-		bool CPUThreadInitialize();
+		bool CPUThreadInitialize(bool enable_fast_forward_graphics = false);
 
 		/// Cleans up common host state, called on the CPU thread.
 		void CPUThreadShutdown();
@@ -405,8 +419,11 @@ namespace VMManager
 		/// registered, so startup/teardown and CPU-thread-less test harnesses stay unencumbered.
 		bool IsOnCPUThread();
 
-		/// Resets any state for hotkey-related VMs, called on VM startup.
+		/// Discard any previous hold on boot or an explicit speed selection.
 		void ResetVMHotkeyState();
+
+		/// Restore the speed that was active before the hold.
+		void CancelTurboHold();
 
 		/// Updates the variables in the EmuFolders namespace, reloading subsystems if needed.
 		void UpdateEmuFolders();
@@ -431,6 +448,10 @@ namespace VMManager
 
 		/// Called when the internal frame rate changes.
 		void FrameRateChanged();
+
+		/// Map guest cycles to real time using the current field's limiter deadline.
+		s64 GetLimiterTicksPerFrame();
+		u64 GetLimiterFrameStart();
 
 		/// Throttles execution, or limits the frame rate.
 		void Throttle(bool vsync_start);
@@ -470,6 +491,7 @@ namespace VMManager
 		/// The recompiler tests run with no VM, so GetState() reads Shutdown and the EE event
 		/// test returns at its first check; a test of the event test itself sets Running.
 		void SetStateForTests(VMState state);
+		void SetLimiterForTests(LimiterModeType mode, float speed, bool enable_fast_forward_graphics = false);
 #endif
 	} // namespace Internal
 } // namespace VMManager

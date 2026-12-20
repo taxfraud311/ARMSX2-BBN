@@ -28,7 +28,7 @@ ROW_KINDS_WITHOUT_INFO = {
 SAME_IN_EVERY_LANGUAGE = {
     "60 FPS", "AA1", "ARM64 JIT", "BIOS", "CPU", "DNS", "DNS1", "DNS2", "FPS", "FXAA", "IOP", "JIT",
     "OK", "OSD", "PS2", "PS2 HDD", "VU0", "VU1", "ISO, CHD, IMG, BIN, CSO, ZSO, GZ, ELF", "P½",
-    "Fastmem", "Skipdraw", "Multitap", "Smoothstep", "MetalFX Spatial",
+    "Fastmem", "Skipdraw", "Multitap", "Smoothstep", "MetalFX Spatial", "Discord",
     "Bob (BFF)", "Bob (TFF)", "Weave (BFF)", "Weave (TFF)",
     "SEL", "START", "Select", "Start", "Guide / PS",
     "Xbox", "MGS 3", "RetroArch Slang Shaders", "Lottes CRT", "UltraWidescreen / NaturalVision",
@@ -40,7 +40,7 @@ SAME_IN_EVERY_LANGUAGE = {
 
 # Words a language spells the same as English: {text: "languages"}.
 SAME_IN_SOME_LANGUAGES = {
-    "Auto": "de es fr it pt", "Auto 4:3/3:2": "de es fr it pt", "Bloom": "de es fr it pt",
+    "Auto": "de es fr it pt", "Auto 4:3/3:2": "de es fr it pt", "Bloom": "de es fr it pt", "Cyan": "de fr", "Orange": "de fr",
     "Extra": "de es fr it pt", "Hack": "de es fr it pt", "Plasma": "de es fr it pt", "Sakura": "de es fr it pt",
     "Skin": "de es fr it pt", "%d min": "es fr it pt", "App": "de es it pt", "Audio": "de es fr it",
     "Aurora": "de es it pt", "Chevron": "es fr it pt", "Logo": "de fr it pt", "Normal": "de es fr pt",
@@ -49,7 +49,7 @@ SAME_IN_SOME_LANGUAGES = {
     "Layout %d": "de it pt", "Neon": "de it pt", "Patch": "de it pt", "Scanline": "de fr it",
     "Shaders": "es fr pt", "Slot %d": "de it pt", "Slot 1": "de it pt", "Slot 2": "de it pt",
     "Speedhacks": "de es pt", "Touchpad": "de it pt", "Universal": "de es pt", "Volume": "fr it pt",
-    "Widescreen": "es it pt", "Cheat": "de pt", "Cheats": "de pt", "Client": "de fr it", "Eclipse": "es pt",
+    "Widescreen": "es it pt", "Cheat": "de pt", "Cheats": "de pt", "Client": "de fr it", "Compression": "fr", "Eclipse": "es pt",
     "Experimental": "es pt", "Feedback": "de it", "Fix": "de it", "Focus": "fr it", "Image": "de fr",
     "Layouts…": "de pt", "Linear": "de pt", "Manual": "es pt", "Material": "de es pt", "Minimal": "de fr", "Navigation": "de fr",
     "Normal / Vertex": "de fr", "Optimal": "de fr", "Overlay": "de it", "Overlay (OSD)": "de it",
@@ -65,6 +65,8 @@ SAME_IN_SOME_LANGUAGES = {
     "Password": "it", "Performance": "fr", "Performance (50%)": "fr", "Perturbation": "fr",
     "Port 1 + Port 2 Multitap": "de", "Royal": "fr", "Session": "fr", "Sessions": "fr", "Tension": "fr", "Triangle": "fr",
     "Ultraviolet": "fr", "Y / Triangle": "fr",
+    # RetroAchievements words: Hardcore and a bonus "Set" keep their English names.
+    "Hardcore": "de es fr it pt", "Set": "de it",
     # Texture packs are "packs" in French, and "Port" and "Serial" are the usual game words.
     "%@ packs": "fr", "1 pack": "fr", "Source ↗": "fr", "Port": "it", "Serial": "es pt",
     # zh-Hans keeps the word Hack in fix names, as in "OPH 标志 Hack".

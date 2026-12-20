@@ -282,25 +282,35 @@ android {
     productFlavors {
         create("github") {
             dimension = "store"
+            // Discord sign-in returns through a link only this build claims. With the GitHub, Play
+            // and test builds installed side by side, a shared discord-<application id> link made
+            // Android ask which app should take the result (or Discord pick one itself), and the
+            // copy that started the sign-in never finished. Each redirect is registered for the
+            // application in the Discord developer portal; the SDK only accepts schemes that start
+            // with "discord-". Builds with another applicationId (nightly, test) share "-test".
+            val discordScheme = if (armsx2ApplicationId.get() == "com.armsx2")
+                "discord-1531447040435814411-github" else "discord-1531447040435814411-test"
+            manifestPlaceholders["discordAuthScheme"] = discordScheme
+            buildConfigField("String", "DISCORD_AUTH_SCHEME", "\"$discordScheme\"")
             buildConfigField("boolean", "STORAGE_ALL_FILES", "true")
             // In-app GitHub-release updater. Github flavor only — Play forbids self-updating,
             // so the real updater + REQUEST_INSTALL_PACKAGES live in src/github and this stays
             // false for play (which uses the src/play no-op stub).
             buildConfigField("boolean", "IN_APP_UPDATER", "true")
-            // LSFG frame generation. Github flavor only, for two independent reasons: the
-            // upstream project's consumer app is licensed "No Play Store", and the feature
-            // only works when the user supplies their own Lossless.dll, which is not a shape
-            // Play distribution should carry. The NATIVE side is gated here rather than in
-            // Kotlin so a play build never even fetches the library.
-            buildConfigField("boolean", "LSFG", "true")
+            // LSFG frame generation is in both flavours. Its code comes from Eden and lsfg-vk
+            // (GPL-3.0-or-later) and DXVK (zlib); nothing from a "No Play Store" app. It runs only
+            // on the Lossless.dll the user imports from their own copy, so nothing of Lossless
+            // Scaling ships, and nothing executable is downloaded.
             externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=ON" } }
         }
         create("play") {
             dimension = "store"
+            // Its own Discord sign-in link; see the github flavour.
+            manifestPlaceholders["discordAuthScheme"] = "discord-1531447040435814411-play"
+            buildConfigField("String", "DISCORD_AUTH_SCHEME", "\"discord-1531447040435814411-play\"")
             buildConfigField("boolean", "STORAGE_ALL_FILES", "false")
             buildConfigField("boolean", "IN_APP_UPDATER", "false")
-            buildConfigField("boolean", "LSFG", "false")
-            externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=OFF" } }
+            externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=ON" } }
         }
     }
     // Merge the generated bin/resources tree in as a second assets root. Passing

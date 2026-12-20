@@ -86,6 +86,7 @@ set(pcsx2Sources
 	FW.cpp
 	FiFo.cpp
 	FPU.cpp
+	GSPace.cpp
 	GameList.cpp
 	Gif.cpp
 	Gif_Logger.cpp
@@ -212,6 +213,7 @@ set(pcsx2Headers
 	GameDatabase.h
 	Elfheader.h
 	FW.h
+	GSPace.h
 	GameList.h
 	Gif.h
 	Gif_Unit.h
@@ -309,6 +311,8 @@ set(pcsx2CDVDSources
 	CDVD/IsoReader.cpp
 	CDVD/OutputIsoFile.cpp
 	CDVD/ChdFileReader.cpp
+	CDVD/ChdWriter.cpp
+	CDVD/ChdWriterImage.cpp
 	CDVD/CsoFileReader.cpp
 	CDVD/GzippedFileReader.cpp
 	CDVD/ThreadedFileReader.cpp
@@ -323,6 +327,7 @@ set(pcsx2CDVDHeaders
 	CDVD/CDVD_internal.h
 	CDVD/CDVDdiscReader.h
 	CDVD/ChdFileReader.h
+	CDVD/ChdWriter.h
 	CDVD/CsoFileReader.h
 	CDVD/FlatFileReader.h
 	CDVD/GzippedFileReader.h
@@ -371,9 +376,13 @@ set(pcsx2DEV9Sources
 	DEV9/ACATA_IO.cpp
 	DEV9/ACATA_IO_CHD.cpp
 	DEV9/ACATAPI.cpp
+	DEV9/ACCardFile.cpp
+	DEV9/ACCardReader.cpp
 	DEV9/ACCORE.cpp
 	DEV9/ACJV.cpp
+	DEV9/ACMnFlash.cpp
 	DEV9/ACRAM.cpp
+	DEV9/ACSanwaPrinter.cpp
 	DEV9/ACSRAM.cpp
 	DEV9/ACUART.cpp
 	DEV9/ACUART_GLUE.cpp
@@ -441,12 +450,18 @@ set(pcsx2DEV9Headers
 	DEV9/ACATA_IO_CHD.h
 	DEV9/ACATA_IO_WRITES.h
 	DEV9/ACATAPI.h
+	DEV9/ACCardFile.h
+	DEV9/ACCardReader.h
 	DEV9/ACCORE.h
 	DEV9/ACDEV.h
 	DEV9/ACJV.h
 	DEV9/ACJV_Inputs.h
 	DEV9/ACMACROS.h
+	DEV9/ACMnFlash.h
+	DEV9/ACNamcoICCard.h
 	DEV9/ACRAM.h
+	DEV9/ACSanwaCrp.h
+	DEV9/ACSanwaPrinter.h
 	DEV9/ACSRAM.h
 	DEV9/ACUART.h
 	DEV9/ACUART_GLUE.h
@@ -701,6 +716,10 @@ set(pcsx2GSHeaders
 	GS/GSDump.h
 	GS/GSDumpBundle.h
 	GS/GSExtra.h
+	GS/GSFieldShow.h
+	GS/PanelClock.h
+	GS/PanelRequest.h
+	GS/PanelWorkClock.h
 	GS/GSGL.h
 	GS/GSRegs.h
 	GS/GS.h
@@ -762,6 +781,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/Common/GSStreamRingMemoryPolicy.h
 	GS/Renderers/Common/GSTexture.h
 	GS/Renderers/Common/GSVertex.h
+	GS/Renderers/Common/LibretroHandoff.h
 	GS/Renderers/Common/GSVertexTrace.h
 	GS/Renderers/Null/GSDeviceNone.h
 	GS/Renderers/Null/GSNullDeviceProfile.h
@@ -915,6 +935,7 @@ if(USE_VULKAN)
 			GS/Renderers/Vulkan/FrameGen/FrameGen.cpp
 			GS/Renderers/Vulkan/FrameGen/FrameGenPacer.cpp
 			GS/Renderers/Vulkan/FrameGen/LosslessDll.cpp
+			GS/Renderers/Vulkan/FrameGen/Lsfg4Chain.cpp
 			GS/Renderers/Vulkan/FrameGen/LsfgAlpha.cpp
 			GS/Renderers/Vulkan/FrameGen/LsfgBeta.cpp
 			GS/Renderers/Vulkan/FrameGen/LsfgChain.cpp
@@ -933,6 +954,7 @@ if(USE_VULKAN)
 			GS/Renderers/Vulkan/FrameGen/FrameGenPacer.h
 			GS/Renderers/Vulkan/FrameGen/FrameGenTypes.h
 			GS/Renderers/Vulkan/FrameGen/LosslessDll.h
+			GS/Renderers/Vulkan/FrameGen/Lsfg4Chain.h
 			GS/Renderers/Vulkan/FrameGen/LsfgAlpha.h
 			GS/Renderers/Vulkan/FrameGen/LsfgBeta.h
 			GS/Renderers/Vulkan/FrameGen/LsfgChain.h
@@ -949,6 +971,12 @@ if(USE_VULKAN)
 		# The ported sources include each other by bare filename, as they did upstream.
 		target_include_directories(PCSX2_FLAGS INTERFACE
 			"${CMAKE_CURRENT_SOURCE_DIR}/GS/Renderers/Vulkan/FrameGen")
+		# The DXBC translator, for Lossless Scaling 3.3 DLLs and LSFG 4 (LsfgTranslate.cpp). The
+		# Android build adds it whenever it turns this on. On PCSX2_FLAGS, not PCSX2: release builds
+		# compile the GS sources into PCSX2_LTO, which PRIVATE properties on PCSX2 never reach.
+		target_include_directories(PCSX2_FLAGS INTERFACE
+			"${CMAKE_CURRENT_SOURCE_DIR}/../platforms/android/app/src/main/cpp/3rdparty/dxbc/armsx2")
+		target_link_libraries(PCSX2_FLAGS INTERFACE 3rdparty::dxbc)
 	endif()
 
 	# VKLibretro.cpp needs the libretro Vulkan HW-render interface header.
@@ -969,6 +997,7 @@ if(USE_VULKAN)
 		GS/Renderers/Vulkan/VKShaderCache.h
 		GS/Renderers/Vulkan/VKStreamBuffer.h
 		GS/Renderers/Vulkan/VKSwapChain.h
+		GS/Renderers/Vulkan/VKPanelPolicy.h
 	)
 	target_link_libraries(PCSX2_FLAGS INTERFACE vulkan-headers)
 	target_include_directories(PCSX2_FLAGS INTERFACE ${SHADERC_INCLUDE_DIR})
@@ -1094,6 +1123,22 @@ elseif(ANDROID AND NOT ENABLE_LIBRETRO)
 else()
 	list(APPEND pcsx2USBSources
 		USB/usb-eyetoy/cam-noop.cpp
+	)
+endif()
+
+# The libretro core's EyeToy films what the FRONTEND hands it through the
+# libretro camera interface (cam-libretro.cpp), on every platform, and never
+# opens a webcam of its own. It takes the place of the platform backend above;
+# a configure with ENABLE_LIBRETRO is a libretro build (the Qt/SDL frontends are
+# configured off in it), so the swap is made for the whole PCSX2 library.
+if(ENABLE_LIBRETRO)
+	list(FILTER pcsx2USBSources EXCLUDE REGEX "USB/usb-eyetoy/cam-(windows|linux|macos|noop)\\.")
+	list(FILTER pcsx2USBHeaders EXCLUDE REGEX "USB/usb-eyetoy/cam-(windows|linux|macos)\\.")
+	list(APPEND pcsx2USBSources
+		USB/usb-eyetoy/cam-libretro.cpp
+	)
+	list(APPEND pcsx2USBHeaders
+		USB/usb-eyetoy/cam-libretro.h
 	)
 endif()
 

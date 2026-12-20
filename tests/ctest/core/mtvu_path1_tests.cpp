@@ -4,6 +4,8 @@
 // GIF path 1 under MTVU: VU1's wait for room, on the real GS thread.
 
 #include "Config.h"
+#include "GSPace.h"
+#include "VMManager.h"
 #include "Gif_Unit.h"
 #include "MTGS.h"
 #include "MTVU.h"
@@ -120,6 +122,106 @@ namespace
 		GSRendererType m_renderer = GSRendererType::Auto;
 		std::string m_resources;
 	};
+
+#ifdef PCSX2_RECOMPILER_TESTS
+	TEST_F(MtvuPath1GsThread, PacingMarksFollowTheVectorPacketAndResetAfterDrain)
+	{
+		RunWithDeadline("PacingMarksFollowTheVectorPacketAndResetAfterDrain", std::chrono::seconds(20), [&]() {
+			const bool saved = EmuConfig.Speedhacks.DynamicPacing;
+			const auto mode = VMManager::GetLimiterMode();
+			const float speed = VMManager::GetTargetSpeed();
+			VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
+			EmuConfig.Speedhacks.DynamicPacing = true;
+			GSPace::OnBoot();
+			EXPECT_TRUE(GSPace::PacingOn());
+
+			auto& path = gifUnit.gifPath[GIF_PATH_1];
+			QueueProgram();
+			EXPECT_FALSE(GSPace::HoldD1End());
+			MTGS::PaceWake();
+			// A second completion with no new data must share the first mark.
+			EXPECT_FALSE(GSPace::HoldD1End());
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 0u);
+			RunProgram(NopPacket(32));
+			MTGS::WaitGS(false);
+			EXPECT_EQ(path.readAmount.load(), 0);
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 1u);
+
+			GSPace::OnStateLoaded();
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 0u);
+			path.mtvu.fakePackets = 1;
+			EXPECT_FALSE(GSPace::HoldD1End());
+			GSPace::OnEventTest(false);
+			MTGS::WaitGS(false);
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 0u);
+			path.mtvu.fakePackets = 0;
+			QueueProgram();
+			GSPace::OnEventTest(false);
+			RunProgram(NopPacket(32));
+			MTGS::WaitGS(false);
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 1u);
+
+			MTGS::SendPaceMark(2);
+			GSPace::OnShutdown();
+			EXPECT_FALSE(GSPace::ChainSubmitEnabled());
+			EXPECT_EQ(GSPace::PassedMarkForTest(), 0u);
+			EmuConfig.Speedhacks.DynamicPacing = saved;
+			VMManager::Internal::SetLimiterForTests(mode, speed);
+		});
+	}
+#endif
+
+	TEST_F(MtvuPath1GsThread, WrappedProgramCanGrowPastItsOldStart)
+	{
+		auto& path = gifUnit.gifPath[GIF_PATH_1];
+		constexpr u32 start = 5 * _1mb;
+		constexpr u32 kick = 16 * _1kb;
+		auto packet = NopPacket(kick);
+		path.gsPack.offset = path.curOffset = path.curSize = start;
+
+		// The previous programs have drained. This program wraps, then grows past its old start
+		// before publishing anything to the GS thread.
+		for (u32 i = 0; i <= start / kick; ++i)
+		{
+			std::memcpy(packet.data() + 16, &i, sizeof(i));
+			path.CopyGSPacketData(packet.data(), kick);
+			path.ExecuteGSPacketMTVU();
+		}
+		EXPECT_EQ(path.gsPack.offset, 0u);
+		EXPECT_EQ(path.gsPack.size, start + kick);
+		EXPECT_EQ(path.gsPack.readAmount, 0);
+		for (u32 i = 0; i <= start / kick; ++i)
+			EXPECT_EQ(std::memcmp(path.buffer + i * kick + 16, &i, sizeof(i)), 0);
+
+		QueueProgram();
+		path.FinishGSPacketMTVU();
+		vu1Thread.semaXGkick.Post();
+		MTGS::WaitGS(false);
+		EXPECT_EQ(path.readAmount.load(), 0);
+	}
+
+	TEST_F(MtvuPath1GsThread, ProgramAtZeroCanUseThePhysicalTailWithoutWrapping)
+	{
+		auto& path = gifUnit.gifPath[GIF_PATH_1];
+		constexpr u32 kick = 16 * _1kb;
+		auto packet = NopPacket(kick);
+		for (u32 i = 0; i < path.buffSize / kick; ++i)
+		{
+			path.CopyGSPacketData(packet.data(), kick);
+			path.ExecuteGSPacketMTVU();
+		}
+		EXPECT_EQ(path.gsPack.size, path.buffSize);
+		EXPECT_EQ(path.gsPack.readAmount, 0);
+
+		QueueProgram();
+		path.FinishGSPacketMTVU();
+		vu1Thread.semaXGkick.Post();
+		QueueProgram();
+		RunProgram(packet);
+		MTGS::WaitGS(false);
+		EXPECT_EQ(path.curOffset, kick);
+		EXPECT_EQ(path.readAmount.load(), 0);
+	}
 
 	// VU1 waits for room. The GS thread reads every queued program and then stays busy for a second: VU1's wait ends
 	// when the bytes are read, not when the GS thread goes idle.

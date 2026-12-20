@@ -93,6 +93,7 @@
 #include "pcsx2/SIO/Pad/PadBase.h"
 #include "pcsx2/SIO/Pad/PadDualshock2.h"
 #include "pcsx2/SPU2/spu2.h"
+#include "pcsx2/USB/usb-eyetoy/cam-libretro.h"
 #include "pcsx2/Host/AudioStream.h"
 #include "pcsx2/VMManager.h"
 
@@ -616,6 +617,7 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 
 bool Host::HasNativeAchievementNotifications() { return false; }
 void Host::OnAchievementNotification(const char*, float, const char*, const char*, const char*) {}
+void Host::OnAchievementIndicatorsChanged() {}
 
 void Host::OnAchievementsRefreshed()
 {
@@ -801,7 +803,9 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 		}
 	}
 
-	if (VMManager::HasValidVM())
+	// A VM caught in Stopping (retro_unload_game sets it as the loop above exits) still has to be shut down,
+	// or the threads it owns outlive the core.
+	if (VMManager::HasValidVM() || VMManager::GetState() == VMState::Stopping)
 		VMManager::Shutdown(false);
 	if (MTGS::IsOpen())
 	{
@@ -1088,6 +1092,17 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
 		nullptr, "input",
 		{{"disabled", nullptr}, {"port1", "Port 1"}, {"port2", "Port 2"}, {"both", "Ports 1 and 2"},
 			{nullptr, nullptr}}, "disabled"},
+	// What is plugged into each of the console's two front USB sockets. The
+	// EyeToy's picture comes from the frontend's camera interface
+	// (RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE); its microphone opens nothing.
+	{"armsx2_usb1", "USB Port 1", "USB Port 1",
+		"The device in the console's first front USB socket. An EyeToy films what the frontend's camera hands the core.",
+		nullptr, "input",
+		{{"none", "Nothing"}, {"eyetoy", "EyeToy"}, {nullptr, nullptr}}, "none"},
+	{"armsx2_usb2", "USB Port 2", "USB Port 2",
+		"The device in the console's second front USB socket. An EyeToy films what the frontend's camera hands the core.",
+		nullptr, "input",
+		{{"none", "Nothing"}, {"eyetoy", "EyeToy"}, {nullptr, nullptr}}, "none"},
 	{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {{nullptr, nullptr}}, nullptr},
 };
 
@@ -1128,6 +1143,8 @@ static struct retro_variable kCoreVariables[] = {
 	{"armsx2_fast_boot", "Fast boot; enabled|disabled"},
 	{"armsx2_cheats", "Enable cheats; disabled|enabled"},
 	{"armsx2_multitap", "Multitap (restart); disabled|port1|port2|both"},
+	{"armsx2_usb1", "USB port 1; none|eyetoy"},
+	{"armsx2_usb2", "USB port 2; none|eyetoy"},
 	{nullptr, nullptr},
 };
 
@@ -1187,6 +1204,81 @@ static void PopulateBiosOptions(retro_environment_t cb)
 			break;
 		}
 	}
+}
+
+//////////////////////////////////////////////////////////////////////////
+// The frontend's camera, for the EyeToy (cam-libretro.cpp)
+//////////////////////////////////////////////////////////////////////////
+
+static retro_camera_callback s_camera{};
+static bool s_eyetoy_configured = false;
+static bool s_camera_requested = false;
+static bool s_camera_offered = false;
+static bool s_camera_running = false;
+
+static void RETRO_CALLCONV OnCameraFrame(const uint32_t* buffer, unsigned width, unsigned height, size_t pitch)
+{
+	usb_eyetoy::libretro_camera::PushFrame(buffer, width, height, pitch);
+}
+
+// Asked once, as the game loads only when an EyeToy is configured:
+// libretro.h wants the interface asked for in retro_load_game. Nothing is
+// started until a game opens an EyeToy's camera.
+static void RequestCamera()
+{
+	if (s_camera_requested)
+		return;
+	s_camera_requested = true;
+	s_camera = {};
+	s_camera.caps = UINT64_C(1) << RETRO_CAMERA_BUFFER_RAW_FRAMEBUFFER;
+	s_camera.width = usb_eyetoy::libretro_camera::kRequestWidth;
+	s_camera.height = usb_eyetoy::libretro_camera::kRequestHeight;
+	s_camera.frame_raw_framebuffer = OnCameraFrame;
+	s_camera_offered = environ_cb(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE, &s_camera) && s_camera.start && s_camera.stop;
+	s_camera_running = false;
+	if (s_camera_offered)
+		log_cb(RETRO_LOG_INFO, "[USB] frontend camera offered\n");
+	else
+		log_cb(RETRO_LOG_WARN, "[USB] frontend camera not offered: an EyeToy will show a black picture\n");
+}
+
+// From retro_run, the only place libretro.h lets a core start or stop the
+// camera: follows whether a game has an EyeToy's camera open.
+static void SyncCamera()
+{
+	if (!s_camera_offered)
+		return;
+	const bool want = usb_eyetoy::libretro_camera::Wanted();
+	if (want == s_camera_running)
+		return;
+	if (want)
+	{
+		s_camera_running = s_camera.start();
+		log_cb(s_camera_running ? RETRO_LOG_INFO : RETRO_LOG_WARN, "[USB] frontend camera %s\n",
+			s_camera_running ? "started" : "refused to start");
+		if (!s_camera_running)
+			s_camera_offered = false; // asked once a run, not every frame
+	}
+	else
+	{
+		s_camera.stop();
+		s_camera_running = false;
+		log_cb(RETRO_LOG_INFO, "[USB] frontend camera stopped (%llu frames taken of %llu)\n",
+			static_cast<unsigned long long>(usb_eyetoy::libretro_camera::FramesTaken()),
+			static_cast<unsigned long long>(usb_eyetoy::libretro_camera::FramesPushed()));
+	}
+}
+
+static void ReleaseCamera()
+{
+	if (s_camera_running && s_camera.stop)
+		s_camera.stop();
+	s_camera_running = false;
+	s_camera_offered = false;
+	s_camera_requested = false;
+	s_eyetoy_configured = false;
+	s_camera = {};
+	usb_eyetoy::libretro_camera::Reset();
 }
 
 static void ApplyCoreOptions(bool startup)
@@ -1435,6 +1527,30 @@ static void ApplyCoreOptions(bool startup)
 				multitap == 0 ? "off" : multitap == 1 ? "in port 1" : multitap == 2 ? "in port 2" : "in ports 1 and 2",
 				s_lr_count);
 		}
+
+		// The front USB sockets. PCSX2 keeps a port's device as [USBn] Type;
+		// "webcam" subtype 0 is the Sony EyeToy. ApplySettings hot-plugs a change
+		// (USB::CheckForConfigChanges), so a socket filled mid-game reaches it.
+		bool any_eyetoy = false;
+		for (unsigned port = 0; port < 2; port++)
+		{
+			char key[16];
+			std::snprintf(key, sizeof(key), "armsx2_usb%u", port + 1);
+			var = {key, nullptr};
+			const bool eyetoy = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !std::strcmp(var.value, "eyetoy");
+			any_eyetoy |= eyetoy;
+			const std::string section = fmt::format("USB{}", port + 1);
+			const std::string was = s_base_settings->GetStringValue(section.c_str(), "Type", "None");
+			const char* type = eyetoy ? "webcam" : "None";
+			s_base_settings->SetStringValue(section.c_str(), "Type", type);
+			if (eyetoy)
+				s_base_settings->SetUIntValue(section.c_str(), "webcam_subtype", 0u);
+			if (eyetoy || was != type)
+				log_cb(RETRO_LOG_INFO, "[USB] port %u: %s\n", port + 1, eyetoy ? "EyeToy" : "nothing");
+		}
+		s_eyetoy_configured = any_eyetoy;
+		if (!startup && s_eyetoy_configured && !s_camera_requested)
+			log_cb(RETRO_LOG_WARN, "[USB] an EyeToy was added after load; restart the game for the frontend camera\n");
 	}
 
 	if (startup)
@@ -1502,6 +1618,49 @@ static bool CreateVulkanDevice(retro_vulkan_context* context, VkInstance instanc
 }
 #endif
 
+//////////////////////////////////////////////////////////////////////////
+// Frame pacing. The frontend calls retro_run at the game's frame rate, and each
+// call takes one vsync of the game (LibretroHandoff.h), so the frontend's clock
+// is the only one and the emulator's frame limiter stands aside.
+//////////////////////////////////////////////////////////////////////////
+
+// The rate the frontend runs at, as far as the core knows: what
+// retro_get_system_av_info said, or the last change the frontend accepted.
+static constexpr float kInitialFrameRate = 59.94f;
+static float s_frontend_fps = kInitialFrameRate;
+// The last rate announced, accepted or not.
+static float s_announced_fps = kInitialFrameRate;
+
+// The limiter goes on keeping time when nothing waits for retro_run, and for a
+// frontend that will not change its rate: it would run a PAL game at 60 Hz.
+static void UpdateFrameLimiter()
+{
+	bool pacing = false;
+#ifdef ENABLE_VULKAN
+	pacing |= VKLibretro::IsPacing();
+#endif
+#ifdef ENABLE_OPENGL
+	pacing |= GLLibretro::IsPacing();
+#endif
+	const float fps = VMManager::HasValidVM() ? VMManager::GetFrameRate() : s_frontend_fps;
+	VMManager::SetPacedByFrontend(pacing && std::abs(fps - s_frontend_fps) <= 0.25f);
+}
+
+// On once the frontend's context is ready, for the renderer that uses it. Off
+// whenever retro_run is not going to be called, or the GS thread stays parked in
+// the handoff and anything that waits for it deadlocks.
+static void SetFramePacing(bool enabled)
+{
+	enabled &= LibretroCore::s_context_ready.load(std::memory_order_acquire);
+#ifdef ENABLE_VULKAN
+	VKLibretro::SetPacing(enabled && LibretroCore::s_hw_render_vulkan);
+#endif
+#ifdef ENABLE_OPENGL
+	GLLibretro::SetPacing(enabled && GLLibretro::Active);
+#endif
+	UpdateFrameLimiter();
+}
+
 // The GL half of the same story, and it is not the same story at all, because
 // a GL context belongs to one thread while a Vulkan device belongs to none.
 // The frontend's context is current on the thread that calls retro_run; the GS
@@ -1543,11 +1702,11 @@ static void OnGLContextReset(void)
 	else
 	{
 		GLLibretro::Active = true;
-		GLLibretro::SetPacing(true);
 	}
 
 	s_gl_present_fbo = 0;
 	LibretroCore::s_context_ready.store(true, std::memory_order_release);
+	SetFramePacing(true);
 }
 
 static void OnGLContextDestroy(void)
@@ -1563,7 +1722,7 @@ static void OnGLContextDestroy(void)
 	// handle the GS thread holds points into freed driver state, and even
 	// unbinding the context is a fault inside the driver. This is the last
 	// moment those handles are still good.
-	GLLibretro::AbortPacing();
+	SetFramePacing(false);
 	LibretroCore::s_context_ready.store(false, std::memory_order_release);
 
 	if (MTGS::IsOpen())
@@ -1605,16 +1764,14 @@ static void OnContextReset(void)
 	}
 #ifdef ENABLE_VULKAN
 	VKLibretro::SetHWRenderInterface(iface);
-	VKLibretro::SetPacing(true);
 #endif
 	LibretroCore::s_context_ready.store(true, std::memory_order_release);
+	SetFramePacing(true);
 }
 
 static void OnContextDestroy(void)
 {
-#ifdef ENABLE_VULKAN
-	VKLibretro::AbortPacing();
-#endif
+	SetFramePacing(false);
 	LibretroCore::s_context_ready.store(false, std::memory_order_release);
 #ifdef ENABLE_VULKAN
 	VKLibretro::SetHWRenderInterface(nullptr);
@@ -1805,6 +1962,12 @@ RETRO_API void retro_init(void)
 
 RETRO_API void retro_deinit(void)
 {
+	// A frontend that never called retro_unload_game (or is unloading the core right after) would leave the
+	// CPU thread running into dlclose, where destroying a joinable std::thread aborts the whole app. Finish the
+	// shutdown here instead.
+	if (LibretroCore::s_cpu_thread.joinable())
+		retro_unload_game();
+
 	LibretroCore::s_frame_buffer.clear();
 	LibretroCore::s_frame_buffer.shrink_to_fit();
 }
@@ -1831,7 +1994,7 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info* info)
 	info->geometry.max_height = VKLibretro::kMaxCanvasHeight;
 #endif
 	info->geometry.aspect_ratio = 4.0f / 3.0f;
-	info->timing.fps = 59.94;
+	info->timing.fps = kInitialFrameRate;
 	info->timing.sample_rate = 48000.0;
 }
 
@@ -1847,6 +2010,9 @@ RETRO_API void retro_reset(void)
 
 RETRO_API bool retro_load_game(const struct retro_game_info* game)
 {
+	// The frontend asks for the rate again with each game.
+	s_frontend_fps = s_announced_fps = kInitialFrameRate;
+
 	int format = RETRO_PIXEL_FORMAT_XRGB8888;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
 	{
@@ -1863,6 +2029,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
 	}
 
 	ApplyCoreOptions(true);
+	if (s_eyetoy_configured)
+		RequestCamera();
 
 	VMBootParameters params;
 	if (game && game->path)
@@ -2170,18 +2338,15 @@ RETRO_API void retro_unload_game(void)
 		vulkan->set_image(vulkan->handle, nullptr, 0, nullptr, vulkan->queue_index);
 		vulkan->wait_sync_index(vulkan->handle);
 	}
-
-	VKLibretro::AbortPacing(); // GS thread may be parked in PublishFrame
 #endif
-#ifdef ENABLE_OPENGL
-	GLLibretro::AbortPacing(); // same, for the GL handoff
-#endif
+	SetFramePacing(false);
 	s_shutdown_requested.store(true, std::memory_order_release);
 	if (VMManager::HasValidVM())
 		VMManager::SetState(VMState::Stopping);
 	s_cpu_queue_cv.notify_all();
 	if (LibretroCore::s_cpu_thread.joinable())
 		LibretroCore::s_cpu_thread.join();
+	ReleaseCamera();
 
 	s_base_settings.reset();
 	s_secrets_settings.reset();
@@ -2208,6 +2373,7 @@ RETRO_API void retro_run(void)
 	bool options_updated = false;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_updated) && options_updated)
 		ApplyCoreOptions(false);
+	SyncCamera();
 
 	// M3 input: forward the libretro joypads straight into the DualShock2
 	// bind slots (bypasses InputManager entirely).
@@ -2263,6 +2429,11 @@ RETRO_API void retro_run(void)
 		}
 	}
 
+	// How long a call waits for the game's next vsync. Longer than a frame of a
+	// game below full speed, short enough that the frontend's menu still answers
+	// while the game loads or compiles shaders.
+	const auto vsync_wait = std::chrono::milliseconds(VMManager::GetState() == VMState::Running ? 100 : 0);
+
 #ifdef ENABLE_VULKAN
 	if (LibretroCore::s_hw_render_vulkan)
 	{
@@ -2279,7 +2450,7 @@ RETRO_API void retro_run(void)
 		// the frontend keeps the pointer for cached-frame replays.
 		VKLibretro::Frame frame;
 		auto* vulkan = static_cast<retro_hw_render_interface_vulkan*>(VKLibretro::GetHWRenderInterface());
-		if (vulkan && VKLibretro::ConsumeFrame(&frame))
+		if (VKLibretro::TakeFrame(&frame, vsync_wait) && vulkan)
 		{
 			// The GS present path sizes the canvas to the (aspect-expanded)
 			// merged frame, so it changes with the internal resolution — keep
@@ -2330,7 +2501,7 @@ RETRO_API void retro_run(void)
 		static u32 last_gl_width = LibretroCore::kFrameWidth;
 		static u32 last_gl_height = LibretroCore::kFrameHeight;
 		GLLibretro::Frame frame;
-		if (s_gl_hw_render.get_current_framebuffer && GLLibretro::ConsumeFrame(&frame))
+		if (s_gl_hw_render.get_current_framebuffer && GLLibretro::TakeFrame(&frame, vsync_wait))
 		{
 			// Sharing objects does not share ordering: the fence is what says
 			// the GS thread's rendering has actually landed rather than just
@@ -2389,17 +2560,18 @@ RETRO_API void retro_run(void)
 	// frequency (PAL 50Hz, progressive modes), update the frontend.
 	if (VMManager::HasValidVM())
 	{
-		static float reported_fps = 59.94f;
 		const float fps = VMManager::GetFrameRate();
-		if (fps > 1.0f && std::abs(fps - reported_fps) > 0.25f)
+		if (fps > 1.0f && std::abs(fps - s_announced_fps) > 0.25f)
 		{
-			reported_fps = fps;
+			s_announced_fps = fps;
 			struct retro_system_av_info av;
 			retro_get_system_av_info(&av);
 			av.timing.fps = fps;
-			environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av);
+			if (environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av))
+				s_frontend_fps = fps;
 		}
 	}
+	UpdateFrameLimiter();
 
 	// M3 audio: drain whatever SPU2 mixed since the last retro_run out of the
 	// (null-backend) stream ring and hand it to the frontend.
@@ -2440,15 +2612,8 @@ RETRO_API bool retro_serialize(void* data, size_t size)
 	if (!VMManager::HasValidVM())
 		return false;
 
-	// Pacing must be off while retro_run isn't being called, or the GS
-	// thread stays parked in PublishFrame and the state freeze (which needs
-	// the GS thread to respond) deadlocks.
-#ifdef ENABLE_VULKAN
-	VKLibretro::SetPacing(false);
-#endif
-#ifdef ENABLE_OPENGL
-	GLLibretro::SetPacing(false);
-#endif
+	// The state freeze needs the GS thread to respond.
+	SetFramePacing(false);
 
 	std::vector<u8> buffer;
 	bool ok = false;
@@ -2467,14 +2632,7 @@ RETRO_API bool retro_serialize(void* data, size_t size)
 			Console.ErrorFmt("retro_serialize: ZipToBuffer failed: {}", error.GetDescription());
 	}, true);
 
-#ifdef ENABLE_VULKAN
-	if (LibretroCore::s_context_ready.load(std::memory_order_acquire))
-		VKLibretro::SetPacing(true);
-#endif
-#ifdef ENABLE_OPENGL
-	if (GLLibretro::Active && LibretroCore::s_context_ready.load(std::memory_order_acquire))
-		GLLibretro::SetPacing(true);
-#endif
+	SetFramePacing(true);
 
 	if (!ok || sizeof(u64) + buffer.size() > size)
 	{
@@ -2502,12 +2660,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
 	if (zip_size == 0 || zip_size > size - sizeof(u64))
 		return false;
 
-#ifdef ENABLE_VULKAN
-	VKLibretro::SetPacing(false);
-#endif
-#ifdef ENABLE_OPENGL
-	GLLibretro::SetPacing(false);
-#endif
+	SetFramePacing(false);
 
 	bool ok = false;
 	const u8* zip_data = static_cast<const u8*>(data) + sizeof(u64);
@@ -2520,14 +2673,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
 	}, true);
 
-#ifdef ENABLE_VULKAN
-	if (LibretroCore::s_context_ready.load(std::memory_order_acquire))
-		VKLibretro::SetPacing(true);
-#endif
-#ifdef ENABLE_OPENGL
-	if (GLLibretro::Active && LibretroCore::s_context_ready.load(std::memory_order_acquire))
-		GLLibretro::SetPacing(true);
-#endif
+	SetFramePacing(true);
 
 	return ok;
 }

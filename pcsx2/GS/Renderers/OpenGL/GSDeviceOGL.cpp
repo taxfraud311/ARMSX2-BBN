@@ -1589,7 +1589,10 @@ void GSDeviceOGL::SetSwapInterval()
 	// A forced-on vsync beats a frozen display, and the FIFO present pacer still lets
 	// fast-forward exceed the panel rate via dropped presents. (cf. Dolphin BUG_BROKEN_VSYNC)
 	if (interval == 0 && IsMaliGPUProfile())
+	{
+		m_vsync_mode = GSVSyncMode::FIFO;
 		interval = 1;
+	}
 	GLint current_fbo = 0;
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &current_fbo);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -1804,7 +1807,10 @@ void GSDeviceOGL::CollectDriverReport(GSDriverReport::BackendReport& out) const
 GSDevice::PresentResult GSDeviceOGL::DoBeginPresent(bool frame_skip)
 {
 	if (frame_skip)
+	{
+		GLLibretro::SkipFrame();
 		return PresentResult::FrameSkipped;
+	}
 
 	// Libretro: a real present, aimed at a backbuffer texture instead of a
 	// window, so the whole normal path - the aspect-correct PresentRect, the TV
@@ -2690,6 +2696,7 @@ std::string GSDeviceOGL::GetPSSource(const PSSelector& sel)
 		+ fmt::format("#define PS_PAL_FMT {}\n", sel.pal_fmt)
 		+ fmt::format("#define PS_DST_FMT {}\n", sel.dst_fmt)
 		+ fmt::format("#define PS_DEPTH_FMT {}\n", sel.depth_fmt)
+		+ fmt::format("#define PS_DEPTH_AT_PIXEL {}\n", sel.depth_at_pixel)
 		+ fmt::format("#define PS_CHANNEL_FETCH {}\n", sel.channel)
 		+ fmt::format("#define PS_URBAN_CHAOS_HLE {}\n", sel.urban_chaos_hle)
 		+ fmt::format("#define PS_TALES_OF_ABYSS_HLE {}\n", sel.tales_of_abyss_hle)

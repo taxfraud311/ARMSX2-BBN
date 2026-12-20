@@ -162,6 +162,8 @@ void GSRenderer::UpdateRenderFixes()
 template <GSRenderer::MergeMode merge_mode>
 bool GSRenderer::Merge(int field)
 {
+	// Before anything below can reallocate the target it points at or return early.
+	g_gs_device->ClearShaderChainSource();
 	GSVector2i fs(0, 0);
 	GSTexture* tex[3] = { nullptr, nullptr, nullptr };
 	float tex_scale[3] = { 0.0f, 0.0f, 0.0f };
@@ -836,8 +838,9 @@ static const char* GetScreenshotSuffix()
 }
 
 // `announce` false is a screenshot that goes into a dump's zip: the file is gone by the time the OSD
-// would name it, and the dump's own message names the zip.
-static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 height, std::vector<u32> pixels, bool announce = true)
+// would name it, and the dump's own message names the zip. `quiet` also drops the failure message.
+static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 height, std::vector<u32> pixels, bool announce = true,
+	bool quiet = false)
 {
 	RGBA8Image image;
 	image.SetPixels(width, height, std::move(pixels));
@@ -853,7 +856,7 @@ static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 heig
 	// maybe std::async would be better here.. but it's definitely worth threading, large screenshots take a while to compress.
 	std::unique_lock lock(s_screenshot_threads_mutex);
 	s_screenshot_threads.emplace_back([key = std::move(key), filename = std::move(filename), image = std::move(image),
-										  quality = GSConfig.ScreenshotQuality, announce]() {
+										  quality = GSConfig.ScreenshotQuality, announce, quiet]() {
 		if (image.SaveToFile(filename.c_str(), quality))
 		{
 			if (announce && !GSDumpReplayer::IsRunner())
@@ -863,7 +866,7 @@ static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 heig
 					Host::OSD_INFO_DURATION);
 			}
 		}
-		else
+		else if (!quiet)
 		{
 			Host::AddIconOSDMessage(std::move(key), ICON_FA_CAMERA,
 				fmt::format(TRANSLATE_FS("GS", "Failed to save screenshot to '{}'."), Path::GetFileName(filename),
@@ -1037,8 +1040,10 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
-void GSRenderer::SubmitVsync(u32 field, bool registers_written)
+void GSRenderer::SubmitVsync(u32 field, bool registers_written, const std::optional<GSFieldShow::Field>& show)
 {
+	m_show_at_vsync = show;
+
 	// VSYNC is never queued: present runs on the MTGS thread behind a drain, so
 	// the back thread stays off the GSDevice on present paths entirely (which
 	// is also what keeps SW + GL-present devices legal in queued modes).
@@ -1083,32 +1088,11 @@ static GSVector4 RemotePlayArea(const GSVector4& draw_rect)
 }
 #endif
 
-void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
+void GSRenderer::ShowField(const GSFieldShow::Field& show)
 {
-	s_vsync_count++;
-
-	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
-	{
-		if (GSConfig.SaveInfo)
-		{
-			DumpGSPrivRegs(*m_regs, GetDrawDumpPath("%05lld_f%05lld_vsync_gs_reg.txt", s_n, g_perfmon.GetFrame()));
-
-			DumpDrawInfo(false, false, true);
-		}
-
-		if (GSConfig.SaveTransferImages)
-			DumpTransferImages();
-
-		if (GSConfig.SaveFrameStats)
-		{
-			m_perfmon_frame = g_perfmon - m_perfmon_frame;
-			m_perfmon_frame.Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
-			m_perfmon_frame = g_perfmon;
-		}
-	}
-
-	const int fb_sprite_blits = g_perfmon.GetDisplayFramebufferSpriteBlits();
-	const bool fb_sprite_frame = (fb_sprite_blits > 0);
+	const u32 field = show.field;
+	const bool idle_frame = IsIdleFrame();
+	m_new_picture |= show.new_picture;
 
 	bool skip_frame = false;
 	if (GSConfig.SkipDuplicateFrames)
@@ -1117,10 +1101,10 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		switch (PerformanceMetrics::GetInternalFPSMethod())
 		{
 		case PerformanceMetrics::InternalFPSMethod::GSPrivilegedRegister:
-			is_unique_frame = registers_written;
+			is_unique_frame = show.new_picture || show.registers_changed;
 			break;
 		case PerformanceMetrics::InternalFPSMethod::DISPFBBlit:
-			is_unique_frame = fb_sprite_frame;
+			is_unique_frame = show.new_picture;
 			break;
 		default:
 			is_unique_frame = true;
@@ -1146,7 +1130,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	//
 	// Manual skipping omits presentation only. Platform-opted FPS caps may additionally omit final
 	// composition after Merge() has verified the current outputs; emulation and GS writes still run.
-	bool fps_cap_present_skip = false;
+	m_fps_cap_present_skip = false;
 	{
 		const u32 manual_skip = GSGetManualFrameSkip();
 		if (manual_skip > 0)
@@ -1165,36 +1149,17 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	{
 		if (!GSGetPresentCapSuspended())
 		{
-			// Accumulator pacer, not a simple "too soon?" test: advancing the deadline by exactly one
-			// interval holds the requested AVERAGE rate even when it isn't a whole division of the
-			// source (47 or 55 fps work, not just 30/20/15). Resynchronise when we fall more than one
-			// interval behind, so a hitch can't bank credit and then burst.
 			const u64 interval = GSGetMaxPresentInterval();
-			if (interval > 0)
-			{
-				const u64 now = GetCPUTicks();
-				if (m_next_present_deadline == 0 || now + interval < m_next_present_deadline)
-					m_next_present_deadline = now; // first frame, or the clock jumped backwards
-				if (now < m_next_present_deadline)
-				{
-					skip_frame = true;
-					fps_cap_present_skip = true;
-				}
-				else if ((now - m_next_present_deadline) > interval)
-					m_next_present_deadline = now + interval; // far behind: restart the cadence
-				else
-					m_next_present_deadline += interval;
-			}
-			else
-			{
-				m_next_present_deadline = 0;
-			}
+			if (interval == 0)
+				m_present_cap.Reset();
+			else if (!m_present_cap.ShouldPresent(GetCPUTicks(), interval))
+				skip_frame = m_fps_cap_present_skip = true;
 		}
 		else
 		{
 			// Turbo owns presentation cadence while a custom cap is active. Re-prime
 			// from the next normal frame instead of carrying a stale deadline forward.
-			m_next_present_deadline = 0;
+			m_present_cap.Reset();
 		}
 	}
 
@@ -1204,12 +1169,13 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	// correct. Requiring an actual cap-created skip keeps duplicate/manual skips on master's
 	// original full-render path when the default 60 FPS mode is selected.
 	const bool request_skipped_final_render =
-		fps_cap_present_skip && GSGetPresentCapRenderSkip() &&
+		m_fps_cap_present_skip && GSGetPresentCapRenderSkip() &&
 		GSIsHardwareRenderer() &&
 		m_regs->EXTWRITE.WRITE == 0 &&
 		m_snapshot.empty() && !m_dump && m_dump_frames == 0 &&
 		!GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()) && g_gs_device->GetCurrent() != nullptr;
 
+	const u64 draws_before = s_n;
 	bool merged_frame;
 	if (!request_skipped_final_render)
 	{
@@ -1233,18 +1199,8 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	if (!skipped_final_render)
 		m_consecutive_blank_frames = blank_frame ? (m_consecutive_blank_frames + 1) : 0;
 
-	m_last_draw_n = s_n;
-	m_last_transfer_n = s_transfer_n;
-
-	// Only cap-created skips may defer the maintenance scan. Native 60 FPS,
-	// duplicate-frame skips, and manual skips retain master's AgePool() behavior.
-	if (!idle_frame)
-	{
-		if (fps_cap_present_skip && GSGetPresentCapRenderSkip())
-			g_gs_device->AgePoolAfterPresentCapSkip();
-		else
-			g_gs_device->AgePool();
-	}
+	// Merge counts as a draw, and is not one the game made.
+	m_last_draw_n += s_n - draws_before;
 
 #ifdef __ANDROID__
 	// Suppress only startup blanks, before the GS has produced any output. Mid-game blank/fade
@@ -1278,7 +1234,8 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		if (BeginPresentFrame(true))
 			EndPresentFrame();
 
-		PerformanceMetrics::Update(registers_written, fb_sprite_frame, skip_frame);
+		if (!skip_frame)
+			PerformanceMetrics::OnFrameShown();
 	}
 	else
 	{
@@ -1441,12 +1398,12 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 				g_gs_device->NotePresentHasNewFrame();
 				// Frame generation repeats this blit for its generated frames, so it needs the present
 				// to be only that blit: the upscalers and CAS above draw it themselves, a TV shader
-				// filters it, rotation turns it.
+				// filters it. A turned present is fine: frame generation turns its frames the same way.
 				g_gs_device->NotePresentGeometry(src_rect, draw_rect, GSConfig.LinearPresent != GSPostBilinearMode::Off,
 					GSConfig.Upscaler == GSUpscaler::Off && GSConfig.CASMode == GSCASMode::Disabled &&
 						s_tv_shader_indices[GSConfig.TVShader] == PresentShader::COPY && !s_sbs_vr &&
 						GSConfig.LinearPresent != GSPostBilinearMode::BilinearSharp &&
-						g_gs_device->GetPresentRotation() == DisplayRotation::Rot0 && !g_gs_device->UsesLowerLeftOrigin());
+						!g_gs_device->UsesLowerLeftOrigin());
 			}
 
 			EndPresentFrame();
@@ -1456,8 +1413,51 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			PerformanceMetrics::OnGPUPresent(gpu_time, gpu_stats.vs_invocations, gpu_stats.ps_invocations);
 		}
 
-		PerformanceMetrics::Update(registers_written, fb_sprite_frame, false);
+		PerformanceMetrics::OnFrameShown();
 	}
+}
+
+void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
+{
+	s_vsync_count++;
+
+	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
+	{
+		if (GSConfig.SaveInfo)
+		{
+			DumpGSPrivRegs(*m_regs, GetDrawDumpPath("%05lld_f%05lld_vsync_gs_reg.txt", s_n, g_perfmon.GetFrame()));
+
+			DumpDrawInfo(false, false, true);
+		}
+
+		if (GSConfig.SaveTransferImages)
+			DumpTransferImages();
+
+		if (GSConfig.SaveFrameStats)
+		{
+			m_perfmon_frame = g_perfmon - m_perfmon_frame;
+			m_perfmon_frame.Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
+			m_perfmon_frame = g_perfmon;
+		}
+	}
+
+	if (m_show_at_vsync)
+		ShowField(*m_show_at_vsync);
+
+	m_last_draw_n = s_n;
+	m_last_transfer_n = s_transfer_n;
+
+	// Only cap-created skips may defer the maintenance scan. Native 60 FPS,
+	// duplicate-frame skips, and manual skips retain master's AgePool() behavior.
+	if (!idle_frame)
+	{
+		if (m_fps_cap_present_skip && GSGetPresentCapRenderSkip())
+			g_gs_device->AgePoolAfterPresentCapSkip();
+		else
+			g_gs_device->AgePool();
+	}
+
+	PerformanceMetrics::Update(registers_written, std::exchange(m_new_picture, false));
 
 	// snapshot
 	const GSSnapshotAction snapshot_action =
@@ -1490,6 +1490,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		if (snapshot_action.open_dump)
 		{
 			m_dump_frames = m_snapshot_dump_frames;
+			m_dump_quiet = m_snapshot_quiet;
 
 			// Always, not under UserHacks_ReadTCOnClose: a dump's local memory has to be what
 			// the game had, and the hardware renderer keeps drawn targets on the GPU -- only EE
@@ -1517,26 +1518,27 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			SaveSnapshotToMemory(DUMP_SCREENSHOT_WIDTH, DUMP_SCREENSHOT_HEIGHT, true, false,
 				&screenshot_width, &screenshot_height, &screenshot_pixels);
 
+			const GSPrivRegSet dump_regs = GSGetDumpRegisters();
 			std::string_view compression_str;
 			if (GSConfig.GSDumpCompression == GSDumpCompressionMethod::Uncompressed)
 			{
 				m_dump = GSDumpBase::CreateUncompressedDump(m_snapshot, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
-					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
+					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, &dump_regs);
 				compression_str = TRANSLATE_SV("GS", "with no compression");
 			}
 			else if (GSConfig.GSDumpCompression == GSDumpCompressionMethod::LZMA)
 			{
 				m_dump = GSDumpBase::CreateXzDump(m_snapshot, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
-					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
+					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, &dump_regs);
 				compression_str = TRANSLATE_SV("GS", "with LZMA compression");
 			}
 			else
 			{
 				m_dump = GSDumpBase::CreateZstDump(m_snapshot, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
-					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
+					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, &dump_regs);
 				compression_str = TRANSLATE_SV("GS", "with Zstandard compression");
 			}
 
@@ -1549,13 +1551,16 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			// streams to disk now and packs them when it closes, which is the first moment all
 			// three are complete.
 			m_dump->SetBundle(GSDumpBundle::ZipPath(m_snapshot),
-				{GSDriverReport::SidecarPath(m_snapshot), screenshot_path});
+				{GSDriverReport::SidecarPath(m_snapshot), screenshot_path}, m_dump_quiet);
 
-			Host::AddKeyedOSDMessage("GSDump",
-				fmt::format(TRANSLATE_FS("GS", "Saving {0} GS dump {1} to '{2}'"),
-					(m_dump_frames == 1) ? TRANSLATE_SV("GS", "single frame") : TRANSLATE_SV("GS", "multi-frame"), compression_str,
-					Path::GetFileName(m_dump->GetFinalPath())),
-				Host::OSD_INFO_DURATION);
+			if (!m_dump_quiet)
+			{
+				Host::AddKeyedOSDMessage("GSDump",
+					fmt::format(TRANSLATE_FS("GS", "Saving {0} GS dump {1} to '{2}'"),
+						(m_dump_frames == 1) ? TRANSLATE_SV("GS", "single frame") : TRANSLATE_SV("GS", "multi-frame"), compression_str,
+						Path::GetFileName(m_dump->GetFinalPath())),
+					Host::OSD_INFO_DURATION);
+			}
 
 			s_dump_vsyncs_to_open.store(s_vsync_count - s_dump_request_vsync, std::memory_order_relaxed);
 			SetDumpPhase(GSDumpPhase::Recording);
@@ -1571,9 +1576,9 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			&screenshot_width, &screenshot_height, &screenshot_pixels))
 		{
 			CompressAndWriteScreenshot(screenshot_path,
-				screenshot_width, screenshot_height, std::move(screenshot_pixels), !snapshot_action.open_dump);
+				screenshot_width, screenshot_height, std::move(screenshot_pixels), !snapshot_action.open_dump, m_snapshot_quiet);
 		}
-		else
+		else if (!m_snapshot_quiet)
 		{
 			Host::AddIconOSDMessage("GSScreenshot", ICON_FA_CAMERA,
 				TRANSLATE_SV("GS", "Failed to render/download screenshot."), Host::OSD_ERROR_DURATION);
@@ -1581,13 +1586,15 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 
 		m_snapshot = {};
 		m_snapshot_dump_frames = 0;
+		m_snapshot_quiet = false;
 	}
 
 	// Independent of the request above: a recording takes this frame whether or not a snapshot
 	// landed on it. Making these two alternatives is what dropped the frame boundary.
 	if (snapshot_action.record_vsync)
 	{
-		if (m_dump->VSync(field, snapshot_action.dump_is_last, m_regs))
+		const GSPrivRegSet dump_regs = GSGetDumpRegisters();
+		if (m_dump->VSync((dump_regs.CSR.U32[0] & 0x2000) ? 0 : 1, snapshot_action.dump_is_last, &dump_regs))
 		{
 			// Every frame is in the dump. What follows (writing the screenshot, finishing the
 			// compressed stream, building the zip) takes seconds on a handheld and needs no running
@@ -1598,9 +1605,12 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			Console.WriteLn("GSDump: recorded; opened %u vsync(s) and finished %u vsync(s) after the request.",
 				s_dump_vsyncs_to_open.load(std::memory_order_relaxed), s_dump_vsyncs_to_recorded.load(std::memory_order_relaxed));
 
-			Host::AddKeyedOSDMessage("GSDump",
-				fmt::format(TRANSLATE_FS("GS", "Saved GS dump to '{}'."), Path::GetFileName(m_dump->GetFinalPath())),
-				Host::OSD_INFO_DURATION);
+			if (!m_dump_quiet)
+			{
+				Host::AddKeyedOSDMessage("GSDump",
+					fmt::format(TRANSLATE_FS("GS", "Saved GS dump to '{}'."), Path::GetFileName(m_dump->GetFinalPath())),
+					Host::OSD_INFO_DURATION);
+			}
 			// Closes the dump and packs the zip. A failed pack replaces the message above.
 			m_dump.reset();
 			SetDumpPhase(GSDumpPhase::Done);
@@ -1615,7 +1625,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		DumpTransferImages();
 }
 
-bool GSRenderer::QueueSnapshot(const std::string& path, const u32 gsdump_frames)
+bool GSRenderer::QueueSnapshot(const std::string& path, const u32 gsdump_frames, bool quiet)
 {
 	if (!m_snapshot.empty())
 		return false;
@@ -1628,6 +1638,7 @@ bool GSRenderer::QueueSnapshot(const std::string& path, const u32 gsdump_frames)
 
 	// this is really gross, but wx we get the snapshot request after shift...
 	m_snapshot_dump_frames = gsdump_frames;
+	m_snapshot_quiet = quiet;
 
 	// A dump request starts a new status. One that lands on a recording already running is refused
 	// at the VSync that serves it and must not reset what that recording reports.
@@ -1708,11 +1719,21 @@ std::string GSGetBaseSnapshotFilename()
 	return Path::Combine(EmuFolders::Snapshots, GSGetBaseFilename());
 }
 
-void GSRenderer::StopGSDump()
+void GSRenderer::StopGSDump(bool close_now)
 {
+	if (close_now && m_dump)
+	{
+		SetDumpPhase(GSDumpPhase::Packing);
+		m_dump.reset();
+		SetDumpPhase(GSDumpPhase::Done);
+	}
 	m_snapshot = {};
 	m_snapshot_dump_frames = 0;
+	m_snapshot_quiet = false;
 	m_dump_frames = 0;
+	// A queued request is dropped; an open dump still closes at its next frame.
+	if (!m_dump && s_dump_phase.load(std::memory_order_acquire) == static_cast<u32>(GSDumpPhase::Queued))
+		SetDumpPhase(GSDumpPhase::Idle);
 }
 
 void GSRenderer::PresentCurrentFrame()

@@ -9,12 +9,14 @@
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
+#include "GSPace.h"
 #include "GS/Renderers/HW/GSDrawRow.h"
 #include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKCalibratedTimestamps.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "GS/Renderers/Vulkan/VKPanelPolicy.h"
 #include "GS/Renderers/Vulkan/VKLibretro.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 
@@ -1445,20 +1447,20 @@ bool GSDeviceVK::CreateAllocator()
 	return true;
 }
 
-bool GSDeviceVK::CreateCommandBuffers()
+bool GSDeviceVK::CreateCommandBuffers(bool expand)
 {
 	VkResult res;
-
-	uint32_t frame_index = 0;
-	for (FrameResources& resources : m_frame_resources)
+	const u32 end = expand ? NUM_COMMAND_BUFFERS : DEFAULT_COMMAND_BUFFERS;
+	for (u32 frame_index = expand ? DEFAULT_COMMAND_BUFFERS : 0; frame_index < end; ++frame_index)
 	{
-		resources.needs_fence_wait = false;
+		FrameResources& resources = m_frame_resources[frame_index];
 
 		VkCommandPoolCreateInfo pool_info = {
 			VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, m_graphics_queue_family_index};
 		res = vkCreateCommandPool(m_device, &pool_info, nullptr, &resources.command_pool);
 		if (res != VK_SUCCESS)
 		{
+			resources.command_pool = VK_NULL_HANDLE;
 			LOG_VULKAN_ERROR(res, "vkCreateCommandPool failed: ");
 			return false;
 		}
@@ -1485,6 +1487,7 @@ bool GSDeviceVK::CreateCommandBuffers()
 		res = vkCreateFence(m_device, &fence_info, nullptr, &resources.fence);
 		if (res != VK_SUCCESS)
 		{
+			resources.fence = VK_NULL_HANDLE;
 			LOG_VULKAN_ERROR(res, "vkCreateFence failed: ");
 			return false;
 		}
@@ -1493,11 +1496,10 @@ bool GSDeviceVK::CreateCommandBuffers()
 		// The frame's descriptor pools are NOT created here. They are a chain grown on demand by
 		// AllocateDescriptorSetFromFramePool, so a device that never allocates from it never has
 		// one, and a device that needs a thousand sets gets a thousand sets.
-
-		++frame_index;
 	}
 
-	ActivateCommandBuffer(0);
+	if (!expand)
+		ActivateCommandBuffer(0);
 	return true;
 }
 
@@ -1827,15 +1829,19 @@ void GSDeviceVK::WaitForFenceCounter(u64 fence_counter)
 	// ActivateCommandBuffer is not one of these. One per frame serializes the pipeline, which is
 	// why the count matters and the magnitude does not.
 	g_perfmon.Put(GSPerfMon::GpuBlockingWaits, 1);
+	WaitForSubmission(fence_counter);
+}
 
+void GSDeviceVK::WaitForSubmission(u64 fence_counter)
+{
 	// Find the first command buffer which covers this counter value.
-	u32 index = (m_current_frame + 1) % NUM_COMMAND_BUFFERS;
+	u32 index = m_command_ring.Next(m_current_frame);
 	while (index != m_current_frame)
 	{
 		if (m_frame_resources[index].fence_counter >= fence_counter)
 			break;
 
-		index = (index + 1) % NUM_COMMAND_BUFFERS;
+		index = m_command_ring.Next(index);
 	}
 
 	pxAssert(index != m_current_frame);
@@ -1996,8 +2002,8 @@ void GSDeviceVK::ReadGPUTiming(u32 index)
 
 void GSDeviceVK::ScanForCommandBufferCompletion()
 {
-	for (u32 check_index = (m_current_frame + 1) % NUM_COMMAND_BUFFERS; check_index != m_current_frame;
-	     check_index = (check_index + 1) % NUM_COMMAND_BUFFERS)
+	for (u32 check_index = m_command_ring.Next(m_current_frame); check_index != m_current_frame;
+	     check_index = m_command_ring.Next(check_index))
 	{
 		FrameResources& resources = m_frame_resources[check_index];
 		if (resources.fence_counter <= m_completed_fence_counter)
@@ -2076,6 +2082,7 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
+		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -2083,7 +2090,7 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 	// Clean up any resources for command buffers between the last known completed buffer and this
 	// now-completed command buffer. If we use >2 buffers, this may be more than one buffer.
 	const u64 now_completed_counter = m_frame_resources[index].fence_counter;
-	u32 cleanup_index = (m_current_frame + 1) % NUM_COMMAND_BUFFERS;
+	u32 cleanup_index = m_command_ring.Next(m_current_frame);
 	while (cleanup_index != m_current_frame)
 	{
 		FrameResources& resources = m_frame_resources[cleanup_index];
@@ -2093,7 +2100,7 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 		if (resources.fence_counter > m_completed_fence_counter)
 			CommandBufferCompleted(cleanup_index);
 
-		cleanup_index = (cleanup_index + 1) % NUM_COMMAND_BUFFERS;
+		cleanup_index = m_command_ring.Next(cleanup_index);
 	}
 
 	m_completed_fence_counter = now_completed_counter;
@@ -2107,6 +2114,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	FlushRun();
 	FrameResources& resources = m_frame_resources[m_current_frame];
 	resources.draws = m_draws_since_submit;
+	if (GSPace::ChainSubmitEnabled())
+	{
+		m_chain_draws += m_draws_since_submit - m_chain_counted;
+		m_chain_counted = 0;
+		m_chain_pending = false;
+	}
 	m_render_passes_since_submit = 0;
 	m_draws_since_submit = 0;
 	m_next_in_pass_kick_offer = m_readback_kick_draws;
@@ -2230,6 +2243,7 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
+		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -2256,6 +2270,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 			return;
 		}
 
+		WaitForPresentBefore();
+		if (m_last_submit_failed)
+			return;
+
 		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 			present_swap_chain->GetRenderingFinishedSemaphorePtr(), 1, present_swap_chain->GetSwapChainPtr(),
 			present_swap_chain->GetCurrentImageIndexPtr(), nullptr};
@@ -2273,6 +2291,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		}
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 		{
+			PanelSync::InvalidatePresentation();
+#ifdef __ANDROID__
+			// Keep surface loss ahead of an optional rebuild on the next frame.
+			if (res == VK_ERROR_SURFACE_LOST_KHR)
+				present_swap_chain->MarkSurfaceLost();
+#endif
 			// VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.
 			if (res == VK_ERROR_OUT_OF_DATE_KHR)
 				// Defer until next frame, otherwise resizing would invalidate swapchain before next present.
@@ -2286,13 +2310,31 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// The surface turned (device rotated, window moved to a display mounted the other way):
 		// rebuild with the new pre-rotation next frame. Other SUBOPTIMALs keep the swap chain.
 		if (res == VK_SUBOPTIMAL_KHR && present_swap_chain->HasSurfaceRotationChanged())
+		{
+			PanelSync::InvalidatePresentation();
 			m_resize_requested = true;
+		}
 
 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
 		// Credit to dxvk for the idea.
 		present_swap_chain->AcquireNextImage();
 	}
+}
+
+void GSDeviceVK::WaitForPresentBefore()
+{
+	ScanForCommandBufferCompletion();
+	const u64 before = std::exchange(m_last_present_fence_counter, GetCurrentFenceCounter());
+	const bool unfinished = before > m_completed_fence_counter;
+	// An earlier chain wait can have completed the previous present.
+	const bool found_behind = std::exchange(m_chain_found_behind, false);
+	m_unfinished_presents = (m_unfinished_presents << 1) | ((unfinished || found_behind) ? 1u : 0u);
+
+	// Not a GSPerfMon::GpuBlockingWaits, like the ring's wait in ActivateCommandBuffer, which it comes ahead of: the GPU
+	// keeps the frame just submitted to work on.
+	if (unfinished && IsGPUBehind(m_unfinished_presents))
+		WaitForSubmission(before);
 }
 
 void GSDeviceVK::CommandBufferCompleted(u32 index)
@@ -2306,11 +2348,80 @@ void GSDeviceVK::CommandBufferCompleted(u32 index)
 	ReadGPUTiming(index);
 }
 
+void GSDeviceVK::EndPacingChain()
+{
+	if (m_last_submit_failed)
+		return;
+
+	FlushDeferredDraws();
+	const u64 draws = m_chain_draws + (m_draws_since_submit - m_chain_counted);
+	if (m_last_submit_failed || !draws || draws * 8 < m_frame_draws_avg)
+		return;
+
+	m_command_ring.Expand([this]() {
+		if (CreateCommandBuffers(true))
+			return true;
+
+		// None of the new slots has recorded commands or allocated descriptors yet.
+		for (u32 i = DEFAULT_COMMAND_BUFFERS; i < NUM_COMMAND_BUFFERS; ++i)
+		{
+			FrameResources& resources = m_frame_resources[i];
+			if (resources.fence)
+				vkDestroyFence(m_device, resources.fence, nullptr);
+			if (resources.command_pool)
+				vkDestroyCommandPool(m_device, resources.command_pool, nullptr);
+			resources = {};
+		}
+		Console.Warning("Vulkan: keeping the original command buffer count");
+		return false;
+	});
+
+	ScanForCommandBufferCompletion();
+	const u64 before = m_chain_counter;
+	m_chain_counter = m_draws_since_submit ? GetCurrentFenceCounter() : GetCurrentFenceCounter() - 1;
+
+	// A pass can span several marks. Exclude the draws up to this mark
+	// when the pass eventually submits.
+	m_chain_draws = 0;
+	m_chain_counted = m_draws_since_submit;
+	m_chain_pending = m_draws_since_submit != 0;
+	if (before <= m_completed_fence_counter || !IsGPUBehind(m_unfinished_presents))
+		return;
+
+	if (m_last_present_fence_counter < m_chain_counter && m_last_present_fence_counter > m_completed_fence_counter)
+		m_chain_found_behind = true;
+	if (m_chain_pending)
+		ExecuteCommandBuffer(false);
+	if (!m_last_submit_failed)
+		WaitForFenceCounter(before);
+}
+
+void GSDeviceVK::SubmitPacingChain()
+{
+	FlushDeferredDraws();
+	if (HasPendingPacingChain())
+		ExecuteCommandBuffer(false);
+}
+
+void GSDeviceVK::ResetPacing()
+{
+	m_chain_counter = 0;
+	m_chain_draws = 0;
+	m_chain_counted = 0;
+	m_chain_pending = false;
+	m_chain_found_behind = false;
+}
+
 void GSDeviceVK::MoveToNextCommandBuffer()
 {
-	ActivateCommandBuffer((m_current_frame + 1) % NUM_COMMAND_BUFFERS);
+	ActivateCommandBuffer(m_command_ring.Next(m_current_frame));
 	InvalidateCachedState();
 	SetInitialState(m_current_command_buffer);
+}
+
+u64 GSDeviceVK::ReuseAfter(u32 index) const
+{
+	return m_command_ring.ReuseAfter(m_next_fence_counter, m_frame_resources[index].fence_counter, GSPace::ChainSubmitEnabled());
 }
 
 void GSDeviceVK::ActivateCommandBuffer(u32 index)
@@ -2320,8 +2431,14 @@ void GSDeviceVK::ActivateCommandBuffer(u32 index)
 	// Wait for the GPU to finish with all resources for this command buffer. This one is the ring
 	// coming round -- the pipeline is full -- not a stall anybody asked for, so it is deliberately
 	// outside GSPerfMon::GpuBlockingWaits.
-	if (resources.fence_counter > m_completed_fence_counter)
-		WaitForCommandBufferCompletion(index);
+	const u64 wait = ReuseAfter(index);
+	if (wait > m_completed_fence_counter)
+	{
+		if (wait == resources.fence_counter)
+			WaitForCommandBufferCompletion(index);
+		else
+			WaitForSubmission(wait);
+	}
 
 	// Reset fence to unsignaled before starting.
 	VkResult res = vkResetFences(m_device, 1, &resources.fence);
@@ -2981,6 +3098,7 @@ void GSDeviceVK::WaitForSpinCompletion(u32 index)
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
+		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -3243,6 +3361,10 @@ bool GSDeviceVK::HasSurface() const
 
 bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 {
+#ifdef __ANDROID__
+	PanelSync::request.Invalidate();
+	m_requested_vsync_mode = vsync_mode;
+#endif
 	if (!GSDevice::Create(vsync_mode, allow_present_throttle))
 		return false;
 
@@ -3352,6 +3474,7 @@ bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 void GSDeviceVK::Destroy()
 {
 #ifdef __ANDROID__
+	PanelSync::request.Invalidate();
 	GSRemotePlay::g_renderer_captures.store(false, std::memory_order_release);
 #endif
 
@@ -3449,7 +3572,7 @@ bool GSDeviceVK::UpdateWindow()
 	// recreate surface in existing swap chain if it already exists
 	if (m_swap_chain)
 	{
-		if (m_swap_chain->RecreateSurface(m_window_info))
+		if (m_swap_chain->RecreateSurface(m_window_info, ResetPanelPresentation(true)))
 		{
 			m_window_info = m_swap_chain->GetWindowInfo();
 			return true;
@@ -3513,7 +3636,7 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 	// make sure previous frames are presented
 	WaitForGPUIdle();
 
-	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale, ResetPanelPresentation(false)))
 	{
 		// AcquireNextImage() will fail, and we'll recreate the surface.
 		Console.Error("VK: Failed to resize swap chain. Next present will fail.");
@@ -3533,8 +3656,23 @@ DisplayRotation GSDeviceVK::GetSurfacePreRotation() const
 	return m_swap_chain ? m_swap_chain->GetPreRotation() : DisplayRotation::Rot0;
 }
 
+GSVSyncMode* GSDeviceVK::ResetPanelPresentation(bool new_surface)
+{
+#ifdef __ANDROID__
+	PanelSync::request.Invalidate();
+	m_panel_queue.changed = false;
+	if (new_surface)
+		m_panel_queue.failed = false;
+	m_vsync_mode = m_requested_vsync_mode;
+	return &m_vsync_mode;
+#else
+	return nullptr;
+#endif
+}
+
 void GSDeviceVK::DestroySurface()
 {
+	ResetPanelPresentation(true);
 	WaitForGPUIdle();
 	m_swap_chain.reset();
 }
@@ -3567,6 +3705,12 @@ std::string GSDeviceVK::GetDriverInfo() const
 void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 {
 	m_allow_present_throttle = allow_present_throttle;
+#ifdef __ANDROID__
+	m_requested_vsync_mode = mode;
+	// Resolve the latest ordinary request on withdrawal, even if it changed while forced.
+	if (m_panel_queue.changed)
+		return;
+#endif
 	if (!m_swap_chain)
 	{
 		// For when it is re-created.
@@ -3582,11 +3726,12 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	}
 
 	// Actually changed? If using a fallback, it might not have.
-	if (m_vsync_mode == mode)
+	if (m_vsync_mode == mode && m_swap_chain->GetPresentMode() == present_mode)
 		return;
 
 	m_vsync_mode = mode;
 
+	PanelSync::InvalidatePresentation();
 	// This swap chain should not be used by the current buffer, thus safe to destroy.
 	WaitForGPUIdle();
 	if (!m_swap_chain->SetPresentMode(present_mode))
@@ -3596,28 +3741,67 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	}
 }
 
-void GSDeviceVK::UpdateFrameGeneration()
+bool GSDeviceVK::UpdatePresentation()
 {
 	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
 	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
 	// the swapchain geometry actually changed. The path goes in first because availability is partly
 	// a question about that file.
 	GSLsfg::SetDllPath(GSConfig.LsfgDllPath);
-	if (!GSConfig.LsfgEnabled || !GSLsfg::IsAvailable())
-	{
-		if (GSLsfg::IsActive())
-			GSLsfg::Shutdown();
-		return;
-	}
+	const bool generate = GSConfig.LsfgEnabled && GSLsfg::IsAvailable();
+	if (!generate && GSLsfg::IsActive())
+		GSLsfg::Shutdown();
+
+#ifdef __ANDROID__
+	// A failed or rotated prefetch belongs to the normal recovery path below.
+	const VkResult prefetch = m_swap_chain->GetPrefetchResult();
+	if (prefetch == VK_SUBOPTIMAL_KHR && m_swap_chain->HasSurfaceRotationChanged())
+		m_resize_requested = true;
+	const bool recovering = m_resize_requested || !m_swap_chain->GetSwapChain() ||
+		(prefetch != VK_SUCCESS && prefetch != VK_SUBOPTIMAL_KHR);
+	const bool eligible = !GSConfig.LsfgEnabled && GSIsHardwareRenderer() && !GSHeadless::IsEnabled() &&
+		!VKLibretro::Active && m_window_info.type == WindowInfo::Type::Android && m_window_info.window_handle &&
+		m_window_info.surface_width && m_window_info.surface_height;
+
+	const auto matches = [this]() {
+		return PanelSync::PanelQueue::Matches(m_swap_chain->GetPresentMode() == VK_PRESENT_MODE_FIFO_KHR,
+			m_swap_chain->GetImageCount());
+	};
+	const auto rebuild = [this](bool panel) {
+		VkPresentModeKHR present = VK_PRESENT_MODE_FIFO_KHR;
+		GSVSyncMode mode = panel ? GSVSyncMode::FIFO : m_requested_vsync_mode;
+		if (!panel && !VKSwapChain::SelectPresentMode(m_swap_chain->GetSurface(), &mode, &present))
+			return false;
+
+		WaitForGPUIdle();
+		if (!m_swap_chain->RebuildSwapChain(present, panel))
+			return false;
+		m_vsync_mode = mode;
+		m_window_info = m_swap_chain->GetWindowInfo();
+		return true;
+	};
+
+	// Frame generation can also have changed both the mode and the image budget.
+	if (!generate && m_swap_chain->IsSizedForFrameGeneration())
+		m_panel_queue.changed = true;
+	if (!m_panel_queue.Update(PanelSync::request, recovering, eligible, m_swap_chain->GetMaxImageCount(), matches, rebuild))
+		return false;
+	if (recovering)
+		return true;
+#endif
+
+	if (!generate)
+		return true;
 
 	if (GSLsfg::SwapChainNeedsRebuild(m_swap_chain->GetPresentMode(), m_swap_chain->GetExtraAcquirableImages(),
 			m_swap_chain->IsSizedForFrameGeneration()) &&
 		!RebuildSwapChainForFrameGeneration())
 	{
-		return;
+		return true; // AcquireNextImage handles surface recovery.
 	}
 
 	GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
+	return true;
 }
 
 bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
@@ -3676,7 +3860,10 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 
 	// Check if the device was lost.
 	if (m_last_submit_failed)
+	{
+		PanelSync::InvalidatePresentation();
 		return PresentResult::DeviceLost;
+	}
 
 	// Once a frame, on every road out of here (presented, skipped, surfaceless), not once a command buffer. VMA only
 	// stores the index, but with the memory budget extension it also fetches the budget from the driver, which on
@@ -3685,7 +3872,11 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	vmaSetCurrentFrameIndex(m_allocator, static_cast<u32>(m_next_fence_counter));
 
 	if (frame_skip)
+	{
+		if (VKLibretro::Active)
+			VKLibretro::SkipFrame();
 		return PresentResult::FrameSkipped;
+	}
 
 	// If we're running surfaceless, kick the command buffer so we don't run out of descriptors.
 	if (!m_swap_chain)
@@ -3759,7 +3950,12 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	}
 
 	// Before anything below records a use of the swap chain: this may rebuild it.
-	UpdateFrameGeneration();
+	if (!UpdatePresentation())
+	{
+		DestroySurface();
+		ExecuteCommandBuffer(false);
+		return PresentResult::FrameSkipped;
+	}
 
 	// SUBOPTIMAL is a success: the image is acquired and presentable. Adreno returns it when the
 	// compositor changes state (the touch overlay redrawing), and rebuilding the swap chain for it
@@ -3768,9 +3964,13 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	// resize, an Android surface change, or OUT_OF_DATE.
 	VkResult res = m_resize_requested ? VK_ERROR_OUT_OF_DATE_KHR : m_swap_chain->AcquireNextImage();
 	if (res == VK_SUBOPTIMAL_KHR && m_swap_chain->HasSurfaceRotationChanged())
+	{
+		PanelSync::InvalidatePresentation();
 		m_resize_requested = true;
+	}
 	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 	{
+		PanelSync::InvalidatePresentation();
 		m_swap_chain->ReleaseCurrentImage();
 
 		if (res == VK_ERROR_OUT_OF_DATE_KHR)
@@ -3795,7 +3995,7 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 				ExecuteCommandBuffer(false);
 				return PresentResult::FrameSkipped;
 			}
-			if (!m_swap_chain->RecreateSurface(m_window_info))
+			if (!m_swap_chain->RecreateSurface(m_window_info, ResetPanelPresentation(true)))
 			{
 				Console.Error("VK: Failed to recreate surface after loss");
 				// Do NOT keep the half-dead swap chain and retry the inline recreate:
@@ -3863,6 +4063,40 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 
 void GSDeviceVK::EndPresent()
 {
+	// Frame generation on a present that is more than the plain blit (on a pre-rotated screen, every
+	// present): the finished screen is copied for it HERE, before the overlay goes on, and the overlay
+	// is drawn afresh onto each generated frame, as on the plain path. Copied after, the overlay was
+	// interpolated along with the game and smeared.
+	bool screen_captured = false;
+	if (GSLsfg::IsActive() && m_swap_chain && m_present_has_new_frame && !m_present_geometry.plain && GetCurrent())
+	{
+		VkCommandBuffer cmd = GetCurrentCommandBuffer();
+		vkCmdEndRenderPass(cmd);
+		GSTextureVK* const screen = m_swap_chain->GetCurrentTexture();
+		screen->TransitionToLayout(cmd, GSTextureVK::Layout::TransferSrc);
+		GSLsfg::GameFrame frame;
+		frame.image = screen->GetImage();
+		frame.src[2] = screen->GetWidth();
+		frame.src[3] = screen->GetHeight();
+		frame.draw[2] = static_cast<float>(screen->GetWidth());
+		frame.draw[3] = static_cast<float>(screen->GetHeight());
+		frame.guest[0] = static_cast<u32>(GetCurrent()->GetWidth());
+		frame.guest[1] = static_cast<u32>(GetCurrent()->GetHeight());
+		GSLsfg::CaptureGameFrame(cmd, &frame);
+		screen->TransitionToLayout(cmd, GSTextureVK::Layout::ColorAttachment);
+
+		const VkRenderPassBeginInfo rp = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+			GetRenderPass(screen->GetVkFormat(), VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_LOAD,
+				VK_ATTACHMENT_STORE_OP_STORE),
+			screen->GetFramebuffer(false),
+			{{0, 0}, {static_cast<u32>(screen->GetWidth()), static_cast<u32>(screen->GetHeight())}}, 0u, nullptr};
+		vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+		const VkViewport vp{0.0f, 0.0f, static_cast<float>(screen->GetWidth()),
+			static_cast<float>(screen->GetHeight()), 0.0f, 1.0f};
+		vkCmdSetViewport(cmd, 0, 1, &vp);
+		screen_captured = true;
+	}
+
 	RenderImGui();
 
 	VkCommandBuffer cmdbuffer = GetCurrentCommandBuffer();
@@ -3903,23 +4137,49 @@ void GSDeviceVK::EndPresent()
 
 	// Frame generation takes the game's own image instead of the finished screen when the present
 	// was only the plain scaled blit, which it can repeat for each generated frame (the ImGui overlay
-	// is drawn onto those afresh). This runs after this frame's Initialize/Shutdown (UpdateFrameGeneration,
+	// is drawn onto those afresh). This runs after this frame's Initialize/Shutdown (UpdatePresentation,
 	// in DoBeginPresent), which may replace the image copied into, and in this frame's command buffer,
 	// where the game texture's layout is tracked.
-	if (GSLsfg::IsActive())
+	if (GSLsfg::IsActive() && !screen_captured)
 	{
 		GSTextureVK* const current = static_cast<GSTextureVK*>(GetCurrent());
 		if (m_present_has_new_frame && m_present_geometry.plain && current)
 		{
-			current->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::TransferSrc);
 			GSLsfg::GameFrame frame;
-			frame.image = current->GetImage();
 			const GSVector4i& src = m_present_geometry.src_rect;
 			const GSVector4& draw = m_present_geometry.draw_rect;
-			frame.src[0] = src.x;
-			frame.src[1] = src.y;
-			frame.src[2] = src.z;
-			frame.src[3] = src.w;
+			const ShaderChainSource& chain = GetShaderChainSource();
+			if (chain.tex && chain.out_size.x > 0 && chain.out_size.y > 0)
+			{
+				// The shader chain drew this frame (#1191). Generate from the frame it shaded, all
+				// of it, as the chain took all of it, and have each generated frame shaded the same
+				// way; the present's rect then maps from the shaded frame into the chain's output.
+				GSTextureVK* const unshaded = static_cast<GSTextureVK*>(chain.tex);
+				unshaded->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::TransferSrc);
+				frame.image = unshaded->GetImage();
+				frame.src[2] = unshaded->GetWidth();
+				frame.src[3] = unshaded->GetHeight();
+				frame.shade = true;
+				frame.shade_size[0] = static_cast<u32>(chain.out_size.x);
+				frame.shade_size[1] = static_cast<u32>(chain.out_size.y);
+				frame.shade_in_size[0] = static_cast<u32>(chain.in_size.x > 0 ? chain.in_size.x : frame.src[2]);
+				frame.shade_in_size[1] = static_cast<u32>(chain.in_size.y > 0 ? chain.in_size.y : frame.src[3]);
+				const float sx = static_cast<float>(chain.out_size.x) / static_cast<float>(current->GetWidth());
+				const float sy = static_cast<float>(chain.out_size.y) / static_cast<float>(current->GetHeight());
+				frame.shade_src[0] = static_cast<float>(src.x) * sx;
+				frame.shade_src[1] = static_cast<float>(src.y) * sy;
+				frame.shade_src[2] = static_cast<float>(src.z) * sx;
+				frame.shade_src[3] = static_cast<float>(src.w) * sy;
+			}
+			else
+			{
+				current->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::TransferSrc);
+				frame.image = current->GetImage();
+				frame.src[0] = src.x;
+				frame.src[1] = src.y;
+				frame.src[2] = src.z;
+				frame.src[3] = src.w;
+			}
 			frame.draw[0] = draw.x;
 			frame.draw[1] = draw.y;
 			frame.draw[2] = draw.z;
@@ -4077,22 +4337,20 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 		m_instance = VKLibretro::Init.instance;
 	else
 		m_instance = CreateVulkanInstance(m_window_info, &m_optional_extensions, enable_debug_utils, enable_validation_layer);
+
+	if (m_instance == VK_NULL_HANDLE && (enable_debug_utils || enable_validation_layer))
+	{
+		enable_debug_utils = false;
+		enable_validation_layer = false;
+		m_instance = CreateVulkanInstance(m_window_info, &m_optional_extensions, enable_debug_utils, enable_validation_layer);
+		if (m_instance != VK_NULL_HANDLE)
+			ERROR_LOG("VK: validation/debug layers requested but are unavailable. Creating non-debug device.");
+	}
+
 	if (m_instance == VK_NULL_HANDLE)
 	{
-		if (enable_debug_utils || enable_validation_layer)
-		{
-			// Try again without the validation layer.
-			enable_debug_utils = false;
-			enable_validation_layer = false;
-			m_instance = CreateVulkanInstance(m_window_info, &m_optional_extensions, enable_debug_utils, enable_validation_layer);
-			if (m_instance == VK_NULL_HANDLE)
-			{
-				Host::ReportErrorAsync("Error", "Failed to create Vulkan instance. Does your GPU and/or driver support Vulkan?");
-				return false;
-			}
-
-			ERROR_LOG("VK: validation/debug layers requested but are unavailable. Creating non-debug device.");
-		}
+		Host::ReportErrorAsync("Error", "Failed to create Vulkan instance. Does your GPU and/or driver support Vulkan?");
+		return false;
 	}
 
 	if (!Vulkan::LoadVulkanInstanceFunctions(m_instance, m_window_system.type))
@@ -5968,8 +6226,15 @@ bool GSDeviceVK::DoApplyShaderChain(GSTexture* sTex, GSTexture* dTex)
 
 		// create() invalidates `preset` unconditionally ("the shader preset is
 		// immediately invalidated"), so it must NOT be freed afterwards on either path.
+		// librashader frees what a frame() call recorded frames_in_flight calls later. Frame
+		// generation also runs the chain once per generated frame, up to three more calls per
+		// vsync, some in one command buffer, so the default of three would free objects a pending
+		// command buffer still uses. Sixteen covers four calls a vsync over four vsyncs in flight.
+		filter_chain_vk_opt_t opt = {};
+		opt.version = LIBRASHADER_CURRENT_VERSION;
+		opt.frames_in_flight = 16;
 		libra_vk_filter_chain_t chain = nullptr;
-		if (libra_error_t err = libra_vk_filter_chain_create(&preset, vk, nullptr, &chain))
+		if (libra_error_t err = libra_vk_filter_chain_create(&preset, vk, &opt, &chain))
 		{
 			ReportShaderChainError("chain create", err);
 			m_shader_chain_failed = true;
@@ -6043,6 +6308,36 @@ bool GSDeviceVK::DoApplyShaderChain(GSTexture* sTex, GSTexture* dTex)
 	// ring and our NUM_COMMAND_BUFFERS ring advance together. The GL backend is immune
 	// because it executes immediately and has no recorded buffer to go stale.
 	ExecuteCommandBuffer(false);
+	return true;
+#endif
+}
+
+bool GSDeviceVK::ShadeGeneratedFrame(VkCommandBuffer cmd, VkImage in, VkFormat in_format, u32 in_w, u32 in_h,
+	VkImage out, VkFormat out_format, u32 out_w, u32 out_h)
+{
+#ifndef ARMSX2_HAS_LIBRASHADER
+	return false;
+#else
+	// Only the chain the real frame just ran through: loading or switching a preset is
+	// DoApplyShaderChain's job, on the GS's own frame.
+	if (!m_shader_chain || m_shader_chain_failed || m_shader_chain_preset != GSConfig.ShaderChainPreset)
+		return false;
+
+	const libra_image_vk_t src = {in, in_format, in_w, in_h};
+	const libra_image_vk_t dst = {out, out_format, out_w, out_h};
+	const libra_viewport_t vp = {0.0f, 0.0f, out_w, out_h};
+	libra_vk_filter_chain_t chain = static_cast<libra_vk_filter_chain_t>(m_shader_chain);
+	if (libra_error_t err = libra_vk_filter_chain_frame(&chain, cmd, m_shader_frame_count, src, dst, &vp, nullptr, nullptr))
+	{
+		// Once: this runs for every generated frame, and the real frames keep their shading.
+		static bool reported = false;
+		if (!std::exchange(reported, true))
+			ReportShaderChainError("generated frame", err);
+		else
+			libra_error_free(&err);
+		return false;
+	}
+	m_shader_frame_count++;
 	return true;
 #endif
 }
@@ -7461,6 +7756,42 @@ bool GSDeviceVK::CompileImGuiPipeline()
 	return true;
 }
 
+bool GSDeviceVK::PresentQuadNDC(const float draw[4], float ndc[8]) const
+{
+	// DrawStretchRect's present quad.
+	const GSVector2i ds = GetPresentationSize();
+	const float inv_x = 2.0f / static_cast<float>(ds.x);
+	const float inv_y = 2.0f / static_cast<float>(ds.y);
+	const float left = draw[0] * inv_x - 1.0f, right = draw[2] * inv_x - 1.0f;
+	const float top = 1.0f - draw[1] * inv_y, bottom = 1.0f - draw[3] * inv_y;
+	const float corners[8] = {left, top, right, top, left, bottom, right, bottom};
+	const DisplayRotation rotation = GetPresentRotation();
+	for (int i = 0; i < 4; i++)
+	{
+		ndc[i * 2] = corners[i * 2];
+		ndc[i * 2 + 1] = corners[i * 2 + 1];
+		RotateNDCForPresent(rotation, ndc[i * 2], ndc[i * 2 + 1]);
+	}
+	return rotation != DisplayRotation::Rot0;
+}
+
+bool GSDeviceVK::OverlayPixelToSwapChain(float lx, float ly, float& px, float& py) const
+{
+	// RenderImGui's rotate_pixel, for frame generation's copy of the overlay.
+	const DisplayRotation rotation = GetPresentRotation();
+	if (rotation == DisplayRotation::Rot0)
+		return false;
+	const float phys_w = static_cast<float>(m_swap_chain ? m_swap_chain->GetImageWidth() : m_window_info.surface_width);
+	const float phys_h = static_cast<float>(m_swap_chain ? m_swap_chain->GetImageHeight() : m_window_info.surface_height);
+	const GSVector2i pres = GetPresentationSize();
+	float x = lx - static_cast<float>(pres.x) * 0.5f;
+	float y = static_cast<float>(pres.y) * 0.5f - ly;
+	RotateNDCForPresent(rotation, x, y);
+	px = x + phys_w * 0.5f;
+	py = phys_h * 0.5f - y;
+	return true;
+}
+
 void GSDeviceVK::RenderImGui()
 {
 	ImGui::Render();
@@ -7614,7 +7945,7 @@ void GSDeviceVK::RenderBlankFrame()
 
 	m_swap_chain->GetCurrentTexture()->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::PresentSrc);
 	SubmitCommandBuffer(m_swap_chain.get());
-	ActivateCommandBuffer((m_current_frame + 1) % NUM_COMMAND_BUFFERS);
+	ActivateCommandBuffer(m_command_ring.Next(m_current_frame));
 }
 
 bool GSDeviceVK::DoCAS(
@@ -8101,6 +8432,7 @@ VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector
 	AddMacro(ss, "PS_PAL_FMT", sel.pal_fmt);
 	AddMacro(ss, "PS_DST_FMT", sel.dst_fmt);
 	AddMacro(ss, "PS_DEPTH_FMT", sel.depth_fmt);
+	AddMacro(ss, "PS_DEPTH_AT_PIXEL", sel.depth_at_pixel);
 	AddMacro(ss, "PS_CHANNEL_FETCH", sel.channel);
 	AddMacro(ss, "PS_URBAN_CHAOS_HLE", sel.urban_chaos_hle);
 	AddMacro(ss, "PS_TALES_OF_ABYSS_HLE", sel.tales_of_abyss_hle);
@@ -10291,6 +10623,11 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 	const bool no_pass_state = !config.ps.HasColorROV() && !config.ps.HasDepthROV() && !g_gs_device->GetColorClipTexture();
 	const bool at_pass_boundary = !InRenderPass() ||
 		(no_pass_state && !(config.rt && config.rt == m_current_render_target) && !(config.ds && config.ds == m_current_depth_target));
+	if (at_pass_boundary && HasPendingPacingChain()) [[unlikely]]
+	{
+		EndRenderPass();
+		ExecuteCommandBuffer(WaitType::None);
+	}
 	const u32 unsubmitted_passes = m_render_passes_since_submit + (InRenderPass() ? 1u : 0u);
 	const bool kick_at_boundary = at_pass_boundary && unsubmitted_passes >= READBACK_KICK_PASSES;
 	// After the gate refuses an in-pass kick, the next offer waits a few draws: offering at every draw
@@ -10304,8 +10641,8 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		// when the next buffer is verifiably complete; otherwise keep recording and retry
 		// at the next boundary.
 		ScanForCommandBufferCompletion();
-		const u32 next_buffer = (m_current_frame + 1) % NUM_COMMAND_BUFFERS;
-		if (m_frame_resources[next_buffer].fence_counter <= m_completed_fence_counter)
+		const u32 next_buffer = m_command_ring.Next(m_current_frame);
+		if (ReuseAfter(next_buffer) <= m_completed_fence_counter)
 		{
 			const u64 kick_start = GetCPUTicks();
 			if (at_pass_boundary)

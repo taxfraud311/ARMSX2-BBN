@@ -80,7 +80,20 @@ void GSgifTransfer(const u8* mem, u32 size);
 void GSgifTransfer1(u8* mem, u32 addr);
 void GSgifTransfer2(u8* mem, u32 size);
 void GSgifTransfer3(u8* mem, u32 size);
-void GSvsync(u32 field, bool registers_written);
+/// A vsync packet: the registers of the next scanout are in place. GSFinishField() comes first, while those of the
+/// field before still are, and shows that field if it was not shown yet (GSFieldShow.h).
+void GSFinishField();
+/// Returns whether the field was shown.
+bool GSvsync(u32 field, bool registers_written, bool may_wait);
+/// The game swapped buffers after the last vsync packet, which did not have the new one.
+void GSLateSwap();
+/// The MTGS thread has run everything the EE sent.
+void GSRingDrained();
+/// A GIF packet of game data has been parsed.
+void GSPacketEnd();
+void GSPaceTransferEnd();
+void GSPaceRingEmpty();
+void GSResetPacing();
 // Manual frameskip (Android low-end devices): present 1 of every (frames+1)
 // VSyncs, skipping presentation of the rest. 0 disables. See GSRenderer::VSync.
 void GSSetManualFrameSkip(u32 frames);
@@ -107,7 +120,8 @@ u32 GSGetVideoDecodeCount();
 int GSfreeze(FreezeAction mode, freezeData* data);
 std::string GSGetBaseSnapshotFilename();
 // False if there is no renderer, or a snapshot is already queued and this request was dropped.
-bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0);
+// `quiet` hides the GS dump and screenshot messages, failures included.
+bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0, bool quiet = false);
 // True while a dump is open and taking frames. Queueing a snapshot over one of these does not
 // start a second dump -- it overwrites the remaining frame count and cuts the recording short.
 bool GSIsDumpRecording();
@@ -142,7 +156,8 @@ bool GSHasFrontParser();
 // Waits until the GS back thread has executed every queued record. MTGS thread only. No-op with
 // GS multi-threading off.
 void GSDrainBackQueue();
-void GSStopGSDump();
+// `close_now` closes an open dump at once; a paused game never reaches its next frame.
+void GSStopGSDump(bool close_now = false);
 void GSPresentCurrentFrame();
 void GSThrottlePresentation();
 void GSGameChanged(const std::string& serial, u32 crc);

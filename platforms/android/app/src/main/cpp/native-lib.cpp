@@ -31,6 +31,7 @@
 #include "GameList.h"
 #include "GameDatabase.h"
 #include "GS/GSPerfMon.h"
+#include "GS/PanelRequest.h"
 #include "GS/GSUtil.h" // GSUtil::AndroidAutoPrefersVulkan (Auto renderer steering)
 #include "GS/Renderers/Common/GSDevice.h" // GSDevice::SetShaderChainParams (shader chain params)
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
@@ -53,6 +54,7 @@
 #include "USB/deviceproxy.h"
 #include "USB/usb-mic/audiodev-oboe.h" // Android microphone capture (Audio settings, Microphone)
 #include "USB/usb-eyetoy/cam-android.h" // Android EyeToy camera (Controls, USB Devices)
+#include "DEV9/ACCardReader.h"
 #include "DEV9/ACJV.h"
 #include "DEV9/ACSRAM.h"
 #include "common/ARCADE.h"
@@ -62,6 +64,7 @@
 #include "common/Error.h"
 #include "common/HTTPDownloaderAndroid.h"
 #include "Host.h"
+#include "Host/AudioStream.h"
 #include "PerGameOverrides.h"
 #include "ImGui/FullscreenUI.h"
 #include "SIO/Pad/PadDualshock2.h"
@@ -557,12 +560,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
     if(_SettingsIsEmpty) {
         VMManager::SetDefaultSettings(si, true, true, true, true, true);
 
-        // FrameLimitEnable is inert in this fork (no read site outside a
-        // commented MTGS check). Frame pacing is driven by SetLimiterMode at
-        // runtime; the persisted bool is applied after Initialize succeeds in
-        // runVMThread below. Don't pre-force it here — that just confuses the
-        // overlay's saved-state display.
-        si.SetIntValue("EmuCore/GS", "VsyncEnable", false);
+        si.DeleteValue("EmuCore/GS", "VsyncEnable");
         si.SetBoolValue("EmuCore/CPU/Recompiler", "EnableFastmem", true);
 
         // ensure all input sources are disabled, we're not using them
@@ -1929,7 +1927,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setFmvAspectRatio(JNIEnv *env, jclass clazz
 extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(JNIEnv *env, jclass clazz,
-                                                          jint p_value) {
+                                                          jint p_value, jint multiplier) {
     // Enum values match LimiterModeType (Config.h:267):
     //   0 Nominal, 1 Turbo, 2 Slomo, 3 Unlimited.
     // Called from Android UI/input threads. SetLimiterMode updates VM timing state and
@@ -1943,7 +1941,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(JNIEnv *env, jclass cl
         case 3: mode = LimiterModeType::Unlimited; break;
         default: return;
     }
-    Host::RunOnCPUThread([mode]() mutable {
+    Host::RunOnCPUThread([mode, multiplier]() mutable {
         if (!VMManager::HasValidVM())
             return;
 
@@ -1954,27 +1952,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(JNIEnv *env, jclass cl
         if (mode == LimiterModeType::Slomo && Achievements::IsHardcoreModeActive())
             mode = LimiterModeType::Nominal;
 
+        if (mode == LimiterModeType::Turbo)
+            EmuConfig.EmulationSpeed.TurboScalar = std::clamp(static_cast<float>(multiplier), 2.0f, 10.0f);
         VMManager::SetLimiterMode(mode);
-        // Suspend the Android present-FPS cap while fast-forwarding (Turbo) so the
-        // speed-up is visible instead of being held at the cap. Unlimited (the
-        // frame-limit-off steady state) keeps the cap — there the user still wants a
-        // bounded DISPLAY rate over uncapped emulation. Re-engages on Nominal.
-        GSSetPresentCapSuspended(mode == LimiterModeType::Turbo);
-    });
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_setTurboScalar(JNIEnv *env, jclass clazz, jfloat p_scalar) {
-    // Fast-forward speed multiplier for Turbo mode. The in-game FF-speed slider sets this just
-    // before engaging Turbo (speedhackLimitermode(1)); at the slider's top the UI uses Unlimited
-    // (mode 3) instead. Clamp mirrors EmulationSpeedOptions::ClampSpeed (0.05-10.0). SetLimiterMode
-    // reads TurboScalar when it recomputes the target speed, so setting this then re-issuing Turbo
-    // applies the new speed live.
-    const float scalar = std::clamp(static_cast<float>(p_scalar), 0.05f, 10.0f);
-    Host::RunOnCPUThread([scalar]() {
-        if (VMManager::HasValidVM())
-            EmuConfig.EmulationSpeed.TurboScalar = scalar;
     });
 }
 
@@ -2084,6 +2064,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setFpsCap(JNIEnv *env, jclass clazz,
             interval = static_cast<u64>(static_cast<double>(GetTickFrequency()) / static_cast<double>(fps));
         // else interval stays 0 → off (no effective cap)
     }
+    if (interval != GSGetMaxPresentInterval())
+        PanelSync::request.Invalidate();
     GSSetMaxPresentFps(fps, interval);
     Console.WriteLnFmt("@@ANDROID_FPSCAP@@ fps={} interval_ticks={}", fps, interval);
 }
@@ -2134,6 +2116,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setFrameSkip(JNIEnv *env, jclass clazz,
     // Applied live on the GS thread via GSRenderer::VSync; emulation still runs
     // every frame (this is a present/GPU-side skip, not an emulation skip).
     const u32 skip = static_cast<u32>(std::clamp(static_cast<int>(p_skip), 0, 5));
+    if (skip != GSGetManualFrameSkip())
+        PanelSync::request.Invalidate();
     GSSetManualFrameSkip(skip);
     Console.WriteLnFmt("@@ANDROID_FRAMESKIP@@ frames={}", skip);
 }
@@ -2729,14 +2713,19 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setEnabledPatches(
         // Load-then-modify: this file ALSO carries the EmuCore per-game overrides written
         // by gameIniCommitWrite, so it must never be regenerated from scratch here.
         INISettingsInterface gsi_file(game_ini);
-        gsi_file.Load();
+        if (!gsi_file.LoadForEdit()) {
+            Console.ErrorFmt("@@ANDROID_PNACH@@ refusing to rewrite {}", game_ini);
+            return;
+        }
         for (const auto& n : all)
             gsi_file.RemoveFromStringList(section, "Enable", n.c_str());
         for (const auto& n : enabled)
             gsi_file.AddToStringList(section, "Enable", n.c_str());
         Error error;
-        if (!gsi_file.Save(&error))
+        if (!gsi_file.Save(&error)) {
             Console.ErrorFmt("@@ANDROID_PNACH@@ game ini save failed: {}", error.GetDescription());
+            return;
+        }
 
         // Mirror into the live in-memory game layer so the next ReloadEnabledLists sees the
         // change without re-reading the file. Null when the game booted without an INI —
@@ -3253,6 +3242,123 @@ Java_kr_co_iefriends_pcsx2_NativeApp_arcadeService(JNIEnv*, jclass, jboolean pre
 }
 
 /// Flips the board's Test switch: the game goes to its test menu (settings, input tests) or leaves it.
+// Arcade card readers (pcsx2/DEV9/ACCardReader, from PCSX2x6). Only the emulated readers: the cards are
+// files in <data>/cards/<game ID>/, one <name>.card.png each (the card's data and its printed face).
+
+/// The running game's card reader, "" when it has none. Fields split by \x1F: media ("ic" or "magnetic"),
+/// readers, whether new cards take a region (Tekken 5), whether new cards can be made at all (a magnetic
+/// card only comes out of the game's own dispenser), the card folder, then per reader (two): the card in
+/// it (file name, "" for none), may insert (1/0), may remove (1/0); then the print count and the card the
+/// last print went on.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardInfo(JNIEnv* env, jclass) {
+    if (!VMManager::HasValidVM() || !Arcade::IsActive())
+        return env->NewStringUTF("");
+    const ACCardReader::Status st = ACCardReader::GetStatus();
+    const ACCardReader::ReaderInfo* info = st.serial.empty() ? nullptr : ACCardReader::GetReaderInfo(st.serial);
+    if (!info || st.backend != ACCardReader::Backend::Native)
+        return env->NewStringUTF("");
+    const char sep = '\x1F';
+    std::string out;
+    out += (info->media == ACCardReader::Media::IC) ? "ic" : "magnetic";
+    out += sep; out += std::to_string(info->readers);
+    out += sep; out += ACCardReader::HasCardRegions(st.serial) ? "1" : "0";
+    out += sep; out += info->card_size ? "1" : "0";
+    out += sep; out += st.card_dir;
+    for (u32 i = 0; i < 2; i++) {
+        out += sep; out += st.cards[i];
+        out += sep; out += st.can_insert[i] ? "1" : "0";
+        out += sep; out += st.can_eject[i] ? "1" : "0";
+    }
+    out += sep; out += std::to_string(st.prints);
+    out += sep; out += st.last_card;
+    return env->NewStringUTF(out.c_str());
+}
+
+/// The cards in the running game's card folder (file names, split by \x1F), "" for none.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardList(JNIEnv* env, jclass) {
+    const ACCardReader::Status st = ACCardReader::GetStatus();
+    if (!Arcade::IsActive() || st.card_dir.empty())
+        return env->NewStringUTF("");
+    std::string out;
+    for (const std::string& name : ACCardReader::ListCards(st.card_dir)) {
+        if (!out.empty())
+            out += '\x1F';
+        out += name;
+    }
+    return env->NewStringUTF(out.c_str());
+}
+
+/// Puts a card (a file name from arcadeCardList) on reader [slot]. False when the reader would not take it.
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardInsert(JNIEnv* env, jclass, jint slot, jstring jname) {
+    if (!VMManager::HasValidVM() || !Arcade::IsActive() || slot < 0 || slot >= static_cast<jint>(ACCardReader::MAX_SLOTS) || !jname)
+        return JNI_FALSE;
+    const std::string dir = ACCardReader::GetStatus().card_dir;
+    const std::string name = GetJavaString(env, jname);
+    if (dir.empty() || name.empty() || name.find('/') != std::string::npos)
+        return JNI_FALSE;
+    const std::string path = Path::Combine(dir, name);
+    bool ok = false;
+    Host::RunOnCPUThread([&]() {
+        if (!Arcade::IsActive())
+            return;
+        ACCardReader::SetPreselectedCard(static_cast<u32>(slot), path);
+        const std::string paths[] = {path};
+        ok = ACCardReader::InsertCard(static_cast<u32>(slot), paths);
+    }, /*block=*/true);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/// Takes the card out of reader [slot] (an IC reader gives back every card on it).
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardEject(JNIEnv*, jclass, jint slot) {
+    if (!VMManager::HasValidVM() || !Arcade::IsActive() || slot < 0 || slot >= static_cast<jint>(ACCardReader::MAX_SLOTS))
+        return JNI_FALSE;
+    bool ok = false;
+    Host::RunOnCPUThread([&]() {
+        if (Arcade::IsActive())
+            ok = ACCardReader::EjectCard(static_cast<u32>(slot));
+    }, /*block=*/true);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/// Makes a blank card the game will issue (an IC card; [region] for Tekken 5: 0 Japan, 1 Export 1, 2 Export 2).
+/// Returns its file name, "" when it could not be made (a card of that name exists).
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardCreate(JNIEnv* env, jclass, jstring jname, jint region) {
+    const ACCardReader::Status st = ACCardReader::GetStatus();
+    if (!Arcade::IsActive() || st.serial.empty() || st.card_dir.empty() || !jname)
+        return env->NewStringUTF("");
+    const std::string name = GetJavaString(env, jname);
+    if (name.empty() || name.find('/') != std::string::npos || name.front() == '.')
+        return env->NewStringUTF("");
+    const std::string path = ACCardReader::CreateCard(st.serial, st.card_dir, name, static_cast<u8>(std::clamp<jint>(region, 0, 2)));
+    return env->NewStringUTF(path.empty() ? "" : std::string(Path::GetFileName(path)).c_str());
+}
+
+/// Moves a card that is not in a reader to the card folder's backups/ (the reader's own delete).
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_arcadeCardDelete(JNIEnv* env, jclass, jstring jname) {
+    const ACCardReader::Status st = ACCardReader::GetStatus();
+    if (!Arcade::IsActive() || st.card_dir.empty() || !jname)
+        return JNI_FALSE;
+    const std::string name = GetJavaString(env, jname);
+    if (name.empty() || name.find('/') != std::string::npos)
+        return JNI_FALSE;
+    for (const std::string& in : st.cards)
+        if (in == name)
+            return JNI_FALSE;
+    return ACCardReader::DeleteCard(st.card_dir, name, nullptr) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_arcadeToggleTest(JNIEnv*, jclass) {
@@ -3756,7 +3862,12 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setDisplayRefreshRate(JNIEnv *env, jclass c
     // Called from the surface layer before onNativeSurfaceChanged so the value is
     // in place when AcquireRenderWindow() reads it during window (re)acquisition.
     std::lock_guard<std::mutex> lock(s_window_mutex);
-    s_window_refresh_rate = (p_hz > 1.0f) ? (float)p_hz : 0.0f;
+    const float rate = p_hz > 1.0f ? p_hz : 0.0f;
+    if (s_window_refresh_rate != rate) {
+        PanelSync::request.Invalidate();
+        s_window_refresh_rate = rate;
+        PanelSync::display_rate.store(rate, std::memory_order_release);
+    }
 }
 
 extern "C"
@@ -3773,6 +3884,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceChanged(JNIEnv *env, jclass 
                                                             jobject p_surface, jint p_width, jint p_height) {
     {
         std::lock_guard<std::mutex> lock(s_window_mutex);
+        PanelSync::request.Invalidate();
         if(s_window) {
             ANativeWindow_release(s_window);
             s_window = nullptr;
@@ -3804,6 +3916,9 @@ JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceDestroyed(JNIEnv *env, jclass clazz) {
     {
         std::lock_guard<std::mutex> lock(s_window_mutex);
+        PanelSync::request.Invalidate();
+        s_window_refresh_rate = 0.0f;
+        PanelSync::display_rate.store(0.0f, std::memory_order_release);
         if(s_window) {
             ANativeWindow_release(s_window);
             s_window = nullptr;
@@ -4066,6 +4181,11 @@ void Host::PumpMessagesOnCPUThread() {
 
     for (auto& function : queue)
         function();
+
+#ifdef ARMSX2_USE_OBOE
+    if (VMManager::HasValidVM())
+        AudioStream::PollOboeError();
+#endif
 }
 
 // Hand the CPU thread role back on every exit of runVMThread. Under the lock the id goes empty, so
@@ -4264,7 +4384,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
         _szPath.empty() ? 1 : 0, _szPath);
     Console.Error("Loading %s", _szPath.c_str());
     BeginBootReports(BootReportPhase::CPUThreadInit);
-    if (!VMManager::Internal::CPUThreadInitialize()) {
+    if (!VMManager::Internal::CPUThreadInitialize(/*enable_fast_forward_graphics=*/true)) {
         Console.Error("@@ANDROID_CPU_THREAD_INIT_FAILED@@");
         {
             std::string reports = EndBootReports();
@@ -4304,6 +4424,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
     s_pause_after_boot.store(false, std::memory_order_release);
     s_vm_booting.store(true, std::memory_order_release);
     BeginBootReports(BootReportPhase::VMInit);
+    // Kotlin applied this game's resolved settings before launching the VM.
+    boot_params.start_unlimited = !Host::GetBaseBoolSettingValue("EmuCore/GS", "FrameLimitEnable", true);
     const VMBootResult boot_result = VMManager::Initialize(boot_params, &boot_error);
     std::string boot_reports = EndBootReports();
     if (boot_result == VMBootResult::StartupSuccess)
@@ -4329,21 +4451,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
                 FileSystem::FileExists(nvm_path.c_str()) ? 1 : 0,
                 Path::GetFileName(BiosPath));
         }
-        // Apply the persisted frame-limit preference now that the VM is up.
-        // The overlay's Frame Limiter toggle stores into the base layer via
-        // setSetting("EmuCore/GS","FrameLimitEnable") + speedhackLimitermode
-        // for live-apply; the live-apply early-returns when no VM exists, so
-        // on a cold start the saved preference would otherwise be ignored
-        // until the user toggled it. Default is `true` (Nominal) to match
-        // VMManager::SetDefaultSettings's behaviour.
-        const bool frame_limit_on = Host::GetBaseBoolSettingValue(
-            "EmuCore/GS", "FrameLimitEnable", true);
-        VMManager::SetLimiterMode(frame_limit_on ? LimiterModeType::Nominal
-                                                 : LimiterModeType::Unlimited);
-        // The present-cap-suspend flag is process-global (it lives in GS.cpp), so a
-        // game stopped mid-fast-forward could leave it set. Clear it on every boot
-        // so a fresh game never starts with its display cap silently bypassed.
-        GSSetPresentCapSuspended(false);
         VMState _vmState = VMState::Running;
         VMManager::SetState(_vmState);
         // A pause asked for while it booted (s_pause_after_boot). From here pause() finds a valid VM.
@@ -4558,6 +4665,26 @@ Java_kr_co_iefriends_pcsx2_NativeApp_lsfgDllChanged(JNIEnv *env, jclass clazz) {
     // lsfgAvailability() stays a pure query, and EndPresent, which asks once per frame, keeps
     // answering from the cache instead of re-reading the DLL inside the present path.
     GSLsfg::InvalidateDllVerdict();
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_lsfgDllHasLsfg4(JNIEnv *env, jclass clazz, jstring dll_path) {
+    const char *path = dll_path ? env->GetStringUTFChars(dll_path, nullptr) : nullptr;
+    const bool has = path && GSLsfg::DllHasLsfg4(std::string(path));
+    if (path)
+        env->ReleaseStringUTFChars(dll_path, path);
+    return has ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_lsfgInspectDll(JNIEnv *env, jclass clazz, jstring dll_path) {
+    const char *path = dll_path ? env->GetStringUTFChars(dll_path, nullptr) : nullptr;
+    const u32 result = path ? GSLsfg::InspectDll(std::string(path)) : 0u;
+    if (path)
+        env->ReleaseStringUTFChars(dll_path, path);
+    return static_cast<jint>(result);
 }
 
 extern "C"
@@ -5629,6 +5756,7 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 
 bool Host::HasNativeAchievementNotifications() { return false; }
 void Host::OnAchievementNotification(const char*, float, const char*, const char*, const char*) {}
+void Host::OnAchievementIndicatorsChanged() {}
 
 void Host::OnAchievementsRefreshed()
 {
@@ -6261,7 +6389,10 @@ static constexpr const char* OWNED_GAME_INI_SECTIONS[] = {
 // sections we regenerate.
 static std::unique_ptr<INISettingsInterface> OpenGameIniForExport(const std::string& path) {
     auto ini = std::make_unique<INISettingsInterface>(path);
-    ini->Load(); // failure just means there was no file yet, i.e. nothing to preserve
+    if (!ini->LoadForEdit()) {
+        Console.ErrorFmt("@@ANDROID_GAMEINI@@ refusing to rewrite {}", path);
+        return nullptr;
+    }
     // Per-host DNS entries live in INDEXED sections (DEV9/Eth/Hosts/Host0, Host1, ...) that can't
     // be listed statically. Read the count BEFORE clearing, since Count lives in the parent
     // section we are about to blank, then clear generously so shrinking the host list can't
@@ -6363,6 +6494,7 @@ static void AndroidWriteStagedGameIni(const std::string& serial, const std::stri
     }
 
     std::unique_ptr<INISettingsInterface> ini = OpenGameIniForExport(path);
+    if (!ini) return;
     for (const auto& [section, key, value] : staged->entries)
         ini->SetStringValue(section.c_str(), key.c_str(), value.c_str());
     CommitGameIniExport(*ini, staged->claims, "boot");
@@ -6381,7 +6513,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_gameIniBeginWrite(JNIEnv*, jclass) {
     if (crc == 0)
         return JNI_FALSE;
     BeginGameIniExport(VMManager::GetGameSettingsPath(VMManager::GetDiscSerial(), crc));
-    return JNI_TRUE;
+    return s_export_game_ini ? JNI_TRUE : JNI_FALSE;
 }
 
 // VM-less variant: rewrite a game's per-game INI when NOTHING is running — the case behind the
@@ -6588,7 +6720,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setElfDiscOverride(JNIEnv* env, jclass, jst
     // GetDiscOverrideFromGameSettings loads.
     const std::string ini_path = VMManager::GetGameSettingsPath(std::string_view(), crc);
     INISettingsInterface si(ini_path);
-    si.Load();  // keep whatever else is in there; this is the same file per-game settings use
+    if (!si.LoadForEdit())
+        return JNI_FALSE;
     if (disc_path.empty())
         si.DeleteValue("EmuCore", "DiscPath");
     else
@@ -6631,7 +6764,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_gameIniBeginWriteForSerial(JNIEnv* env, jcl
         return JNI_FALSE;
     // A serial normally has exactly one CRC-keyed file; rewrite that one.
     BeginGameIniExport(results.front().FileName);
-    return JNI_TRUE;
+    return s_export_game_ini ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -6818,19 +6951,17 @@ Java_kr_co_iefriends_pcsx2_NativeApp_gameIniClaim(JNIEnv* env, jclass, jstring p
         s_export_claims.emplace_back(std::move(section), std::move(key));
 }
 
-// Re-read the running game's per-game file into the game layer, after the app rewrote it. The
-// layer is otherwise only read at boot, so the commit that follows would still apply what the
-// file said then -- values, and which database entries the player had taken back. Applies
-// nothing itself; the caller's commit does. Queued, not waited for (see commitSettings): the
-// commit the caller queues next runs after it.
+// Reload before the next commit or resume, including when the pause menu is still open.
 extern "C" JNIEXPORT void JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_reloadGameSettingsLayer(JNIEnv*, jclass) {
+Java_kr_co_iefriends_pcsx2_NativeApp_reloadGameSettingsLayer(JNIEnv*, jclass, jboolean pacing_only) {
     if (!VMManager::HasValidVM())
         return;
-    // Re-checked inside: the VM can end while this waits in the queue (CloseCPUThreadQueue runs it).
-    Host::RunOnCPUThread([]() {
-        if (VMManager::HasValidVM())
-            VMManager::ReloadGameSettingsLayer();
+    Host::RunOnCPUThread([pacing_only]() {
+        if (!VMManager::HasValidVM())
+            return;
+        VMManager::ReloadGameSettingsLayer();
+        if (pacing_only)
+            VMManager::ApplyDynamicPacing();
     });
 }
 

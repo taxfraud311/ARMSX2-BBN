@@ -116,8 +116,12 @@ void Host::SetMouseLock(bool state)
 {
 }
 
+thread_local bool StubHost::allow_surfaceless_window = false;
+
 std::optional<WindowInfo> Host::AcquireRenderWindow(bool recreate_window)
 {
+	if (StubHost::allow_surfaceless_window)
+		return WindowInfo{};
 	return std::nullopt;
 }
 
@@ -268,6 +272,7 @@ void Host::OnAchievementsLoginSuccess(const char* username, u32 points, u32 sc_p
 
 bool Host::HasNativeAchievementNotifications() { return false; }
 void Host::OnAchievementNotification(const char*, float, const char*, const char*, const char*) {}
+void Host::OnAchievementIndicatorsChanged() {}
 
 void Host::OnAchievementsRefreshed()
 {

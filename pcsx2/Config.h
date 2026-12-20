@@ -197,6 +197,7 @@ enum class SpeedHack
 	// per-game file (an opt-in the governor must obey). Not a game database key:
 	// gamedb-schema.json's speedHacks object is closed (additionalProperties false).
 	DynamicEECycleRate,
+	DynamicPacing,
 	MaxCount,
 };
 
@@ -286,6 +287,15 @@ enum class DisplayRotation : u8
 	Rot90,
 	Rot180,
 	Rot270,
+	MaxCount
+};
+
+// Where an arcade card reader's UART bytes go (DEV9/ACCardReader.h).
+enum class ArcadeCardBackend : u8
+{
+	Native, // reader emulated inside the emulator
+	External, // bytes passed through a pipe to an external reader program
+	Disabled, // no reader on the UART
 	MaxCount
 };
 
@@ -1155,10 +1165,13 @@ struct Pcsx2Config
 		// that is already presenting the game, and the cheaper pipeline is what makes the
 		// feature pay for itself there. Falls back to 3.1 when the user's DLL predates 3.1p.
 		bool LsfgPerformance = true;
-		// LSFG's half-precision shader family. Off by default: phone GPUs run fp16 about twice as
-		// fast, but it needs shaderFloat16 on the device, which is asked for only while this is on
-		// (so turning it on takes effect when the next game starts), and drivers vary with fp16.
-		bool LsfgFp16 = false;
+		// LSFG's half-precision shader family. On by default, as in ARMSX3: phone GPUs run fp16 about
+		// twice as fast. It needs shaderFloat16 on the device, which is asked for only while this is
+		// on (so a change takes effect when the next game starts); a device without it runs fp32.
+		bool LsfgFp16 = true;
+		// Frame generation model: 0 = LSFG 3.1, 1 = LSFG 4. LSFG 4 needs a Lossless.dll from
+		// Lossless Scaling 3.3 or later; with an older one LSFG 3.1 runs.
+		u8 LsfgModel = 0;
 		// Optical-flow resolution, as a percentage of the presented image (25..100). Lower is
 		// cheaper and blurrier. Handed to the library as a DIVISOR — see GSLsfg.cpp.
 		u8 LsfgFlowScale = 100;
@@ -1469,7 +1482,8 @@ struct Pcsx2Config
 			// With iopThread: EE-started SIF0/SIF1 DMA does not hold the IOP. The EE posts the pump as an item stamped
 			// with its cycle, and the IOP runs it when its own clock reaches the stamp (IopThread::DeferSifPump). INI
 			// only, no UI, experimental. After DynamicEECycleRate so that no existing bit moves.
-			iopThreadDeferSif : 1;
+			iopThreadDeferSif : 1,
+			DynamicPacing : 1;
 		BITFIELD_END
 
 		// The player's choices for the VU1 and IOP threads ("VU1ThreadChoice", "IOPThreadChoice"). Not compared: what
@@ -1648,6 +1662,12 @@ struct Pcsx2Config
 		bool RAMVerboseReads = false;
 		bool ATAVerboseReads = false;
 		bool UARTVerbose = false;
+		ArcadeCardBackend CardReaderBackend = ArcadeCardBackend::Native;
+		std::string CardReaderPipe; // empty = the reader's default pipe
+		std::string CardReaderFolder; // root of the per-game card folders, empty = <data>/cards
+		bool CardReaderKeepOriginal = false; // keep an old .bin card's original file in backups/ when it is converted
+
+		static const char* CardReaderBackendNames[];
 
 		void LoadSave(SettingsWrapper& wrap);
 

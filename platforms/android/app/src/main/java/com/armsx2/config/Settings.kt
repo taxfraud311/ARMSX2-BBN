@@ -91,6 +91,8 @@ data class CpuSettings(
      *  on for a game that needs it, and it lives here so that value is kept when the app regenerates the
      *  game's settings file. Off by default. */
     val dynamicEeCycleRate: Boolean = false,
+    /** EmuCore/Speedhacks/DynamicPacing. Only the game's own file may override the database. */
+    val dynamicPacing: Boolean = false,
     /** EE/FPU clamp mode — 0 None / 1 Normal / 2 Extra / 3 Full / 4 Exact
      *  (PCSX2 default Normal). Unpacks to EmuCore/CPU/Recompiler
      *  fpuOverflow/fpuExtraOverflow/fpuFullMode/fpuExactMode.
@@ -461,9 +463,6 @@ data class DisplaySettings(
     val disableShaderCache: Boolean = false,
     /** EmuCore/GS/HWAccurateAlphaTest — accurate hardware alpha test. PCSX2 default off. */
     val hwAccurateAlphaTest: Boolean = false,
-    /** EmuCore/GS/VsyncEnable — sync presentation to the display refresh (less
-     *  tearing/smoother, slightly higher latency). Applies on game restart. */
-    val vsyncEnable: Boolean = false,
 )
 
 /** Hardware and software renderer fixes, including the upscaling fixes (EmuCore/GS). Part of [Settings]. */
@@ -787,10 +786,13 @@ data class GraphicsSettings(
      *  when the user's Lossless.dll predates 3.1p. */
     val lsfgPerformance: Boolean = true,
     /** EmuCore/GS/LsfgFp16 — LSFG's half-precision shader family, which phone GPUs run about
-     *  twice as fast. Off by default: it needs shaderFloat16 on the Vulkan device, which is only
-     *  asked for while this is on (so turning it on takes effect when the next game starts), and
-     *  drivers vary with fp16. The overlay's LSFG line says "fp16" while it is running. */
-    val lsfgFp16: Boolean = false,
+     *  twice as fast. On by default, as in ARMSX3. It needs shaderFloat16 on the Vulkan device,
+     *  which is only asked for while this is on (so a change takes effect when the next game
+     *  starts). The overlay's LSFG line says "fp16" while it is running. */
+    val lsfgFp16: Boolean = true,
+    /** EmuCore/GS/LsfgModel — 0 = LSFG 3.1, 1 = LSFG 4. LSFG 4 needs a Lossless.dll from Lossless
+     *  Scaling 3.3 or later; with an older one the core runs LSFG 3.1. */
+    val lsfgModel: Int = 0,
     /** EmuCore/GS/LsfgFlowScale — optical-flow resolution, as a PERCENTAGE of the presented
      *  image (25..100). Lower is cheaper and blurrier. The native side inverts it: the library
      *  takes a divisor, so 25% becomes 4.0. See GSLsfg.cpp. */
@@ -973,6 +975,8 @@ data class Settings(
         put("EmuCore/Speedhacks", "EECycleRate", "int", cpu.eeCycleRate.toString())
         put("EmuCore/Speedhacks", "EECycleSkip", "int", cpu.eeCycleSkip.toString())
         put("EmuCore/Speedhacks", "DynamicEECycleRate", "bool", cpu.dynamicEeCycleRate.toString())
+        // Include in per-game exports and GameDB claims, never in the live base layer.
+        if (emitSink != null) put("EmuCore/Speedhacks", "DynamicPacing", "bool", cpu.dynamicPacing.toString())
         // EE/FPU + VU clamping (recompiler accuracy). Each mode unpacks to the
         // PCSX2 bit flags below. Needs a recompiler reset (commitSettings /
         // game restart) to take effect.
@@ -1003,28 +1007,9 @@ data class Settings(
         put("EmuCore/Speedhacks", "vuNeonFusions", "bool", cpu.vuNeonFusions.toString())
         put("EmuCore/Speedhacks", "vuDeferredWrites", "bool", cpu.vuDeferredWrites.toString())
         put("EmuCore/Speedhacks", "vuSkipStallSim", "bool", cpu.vuSkipStallSim.toString())
-        // GS frame limit. The setting key is persisted (read by runVMThread
-        // after Initialize so cold starts honor the preference) AND the live
-        // limiter mode is poked via speedhackLimitermode so toggling in-game
-        // takes effect immediately. 0 = Nominal (capped at native rate),
-        // 3 = Unlimited.
+        // Read at boot. A live limiter edit is handled by InGameOverlay, so an
+        // unrelated settings reload cannot replace a held or latched speed.
         put("EmuCore/GS", "FrameLimitEnable", "bool", frameLimit.frameLimitEnable.toString())
-        // Preserve an active fast-forward / slow-down latch, exactly as the in-game overlay's
-        // own frame-limit path does (MainActivityRuntime). Forcing 0/3 unconditionally here
-        // clobbered Turbo on ANY settings apply while fast-forward was engaged — and since
-        // fastForwardToggleActive stayed true, the UI kept reporting "Fast Forward ON" with
-        // the emulator back at nominal speed. Frame-limit-off masked the bug: that path IS
-        // mode 3, so re-asserting it changed nothing, which is why users saw "frame limit off
-        // fast-forwards but fast-forward doesn't".
-        if (emitSink == null) {
-            NativeApp.speedhackLimitermode(
-                when {
-                    MainActivityRuntime.fastForwardToggleActive -> MainActivityRuntime.ffLimiterMode()
-                    MainActivityRuntime.slowDownToggleActive -> 2
-                    else -> if (frameLimit.frameLimitEnable) 0 else 3
-                }
-            )
-        }
         // Framerate/NominalScalar — custom speed / FPS cap as a fraction of
         // native. commitSettings → ApplySettings → CheckForEmulationSpeedConfigChanges
         // → UpdateTargetSpeed picks this up live. Clamp mirrors emucore's
@@ -1454,7 +1439,6 @@ data class Settings(
                 vu1RoundMode = intAt("EmuCore/CPU/VU1.Roundmode") ?: this.emuCore.vu1RoundMode,
             ),
             display = this.display.copy(
-                vsyncEnable = boolAt("EmuCore/GS/VsyncEnable") ?: this.display.vsyncEnable,
                 screenOffsets = boolAt("EmuCore/GS/pcrtc_offsets") ?: this.display.screenOffsets,
                 showOverscan = boolAt("EmuCore/GS/pcrtc_overscan") ?: this.display.showOverscan,
                 antiBlur = boolAt("EmuCore/GS/pcrtc_antiblur") ?: this.display.antiBlur,
@@ -1637,6 +1621,7 @@ data class Settings(
                 lsfgDllPath = strAt("EmuCore/GS/LsfgDllPath") ?: this.graphics.lsfgDllPath,
                 lsfgPerformance = boolAt("EmuCore/GS/LsfgPerformance") ?: this.graphics.lsfgPerformance,
                 lsfgFp16 = boolAt("EmuCore/GS/LsfgFp16") ?: this.graphics.lsfgFp16,
+                lsfgModel = intAt("EmuCore/GS/LsfgModel") ?: this.graphics.lsfgModel,
                 lsfgFlowScale = intAt("EmuCore/GS/LsfgFlowScale") ?: this.graphics.lsfgFlowScale,
                 lsfgTargetRate = intAt("EmuCore/GS/LsfgTargetRate") ?: this.graphics.lsfgTargetRate,
                 shaderChainParams = strAt("EmuCore/GS/ShaderChainParams")?.let { raw ->
@@ -1695,6 +1680,7 @@ data class Settings(
      *  No-op when there is neither. */
     fun writeGameSettingsIni(global: Settings, serial: String? = null, claimsFor: String? = serial) {
         synchronized(gameIniExportLock) {
+            if (!ConfigStore.canExport(claimsFor ?: MainActivityRuntime.currentGame.value?.settingsKey)) return
             // With a running VM the target is the current game (gameIniBeginWrite). With no VM — a
             // per-game Reset done from the library — pass [serial] to locate the file directly;
             // false there means no stale override file exists, so there is nothing to rewrite.
@@ -1706,6 +1692,25 @@ data class Settings(
         }
     }
 
+    internal fun changesOnlyDynamicPacing(previous: Settings): Boolean =
+        cpu.dynamicPacing != previous.cpu.dynamicPacing &&
+            copy(cpu = cpu.copy(dynamicPacing = previous.cpu.dynamicPacing)) == previous
+
+    /** Write the stored game settings before queuing the CPU thread's reload. For a pacing
+     *  switch, the reload applies just that setting. A full [applyTo] would also reissue the
+     *  nominal speed while the player might be holding fast-forward. */
+    internal fun applyToRunningGame(serial: String, pacingOnly: Boolean = false, base: Settings = this) {
+        val running = MainActivityRuntime.currentGame.value?.settingsKey
+        if (running != null && running != serial) {
+            // A different game's library page can be open over a paused game.
+            writeGameSettingsIni(ConfigStore.loadGlobal(), serial)
+            return
+        }
+        writeGameSettingsIni(ConfigStore.loadGlobal(), claimsFor = serial)
+        NativeApp.reloadGameSettingsLayer(pacingOnly)
+        if (!pacingOnly) base.applyTo()
+    }
+
     /** [writeGameSettingsIni] for a game about to boot. Its file cannot be named yet, because the
      *  name carries the disc CRC, so the native side holds the result and writes it just before
      *  the core loads the file (VMManager::UpdateGameSettingsLayer). Without this, a game whose
@@ -1713,6 +1718,10 @@ data class Settings(
      *  database overwrote every one of those settings it also sets. */
     fun stageGameSettingsIni(global: Settings, serial: String) {
         synchronized(gameIniExportLock) {
+            if (!ConfigStore.canExport(serial)) {
+                NativeApp.gameIniClearStage()
+                return
+            }
             if (!NativeApp.gameIniBeginStage(serial)) return
             streamGameSettingsIni(global, serial)
             NativeApp.gameIniCommitWrite()
@@ -1819,6 +1828,7 @@ data class Settings(
         put("EmuCore/GS", "LsfgDllPath", "string", graphics.lsfgDllPath)
         put("EmuCore/GS", "LsfgPerformance", "bool", graphics.lsfgPerformance.toString())
         put("EmuCore/GS", "LsfgFp16", "bool", graphics.lsfgFp16.toString())
+        put("EmuCore/GS", "LsfgModel", "int", graphics.lsfgModel.coerceIn(0, 1).toString())
         // Clamped to the same 25..100 the native side enforces. A value outside it would be
         // coerced there anyway, and the two disagreeing is how a slider ends up looking stuck.
         put("EmuCore/GS", "LsfgFlowScale", "int", graphics.lsfgFlowScale.coerceIn(25, 100).toString())
@@ -1858,7 +1868,6 @@ data class Settings(
         put("EmuCore/GS", "OsdScale", "int", osd.osdScale.coerceIn(25, 500).toString())
         put("EmuCore/GS", "OsdColor", "int", (osd.osdColor and 0xFFFFFF).toString())
         put("EmuCore/GS", "OsdPerformancePos", "int", osd.osdPosition.coerceIn(0, 9).toString())
-        put("EmuCore/GS", "VsyncEnable", "bool", display.vsyncEnable.toString())
         put("EmuCore/GS", "OsdShowVPS", "bool", osd.osdShowVps.toString())
         put("EmuCore/GS", "OsdShowSpeed", "bool", osd.osdShowSpeed.toString())
         put("EmuCore/GS", "OsdShowCPU", "bool", osd.osdShowCpu.toString())
@@ -1981,9 +1990,12 @@ data class Settings(
             hwFixes.disableRenderFixes || hwFixes.preloadFrameData || hwFixes.estimateTextureRegion || hwFixes.drawBuffering ||
             hwFixes.skipDrawStart != 0 || hwFixes.skipDrawEnd != 0
 
+    internal fun toGlobalJson(): JSONObject = toJson().apply { remove("dynamicPacing") }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("eeCycleRate", cpu.eeCycleRate)
         put("dynamicEeCycleRate", cpu.dynamicEeCycleRate)
+        put("dynamicPacing", cpu.dynamicPacing)
         put("eeCycleSkip", cpu.eeCycleSkip)
         put("eeClampMode", cpu.eeClampMode)
         put("vuClampMode", cpu.vuClampMode)
@@ -2194,6 +2206,7 @@ data class Settings(
         put("lsfgDllPath", graphics.lsfgDllPath)
         put("lsfgPerformance", graphics.lsfgPerformance)
         put("lsfgFp16", graphics.lsfgFp16)
+        put("lsfgModel", graphics.lsfgModel)
         put("lsfgFlowScale", graphics.lsfgFlowScale)
         put("lsfgTargetRate", graphics.lsfgTargetRate)
         put("casMode", graphics.casMode)
@@ -2211,7 +2224,6 @@ data class Settings(
         put("osdScale", osd.osdScale)
         put("osdColor", osd.osdColor)
         put("osdPosition", osd.osdPosition)
-        put("vsyncEnable", display.vsyncEnable)
         put("osdShowVps", osd.osdShowVps)
         put("osdShowSpeed", osd.osdShowSpeed)
         put("osdShowCpu", osd.osdShowCpu)
@@ -2344,6 +2356,7 @@ data class Settings(
                     eeCycleRate = json.optInt("eeCycleRate", def.cpu.eeCycleRate),
                     eeCycleSkip = json.optInt("eeCycleSkip", def.cpu.eeCycleSkip),
                     dynamicEeCycleRate = json.optBoolean("dynamicEeCycleRate", def.cpu.dynamicEeCycleRate),
+                    dynamicPacing = json.optBoolean("dynamicPacing", def.cpu.dynamicPacing),
                     eeClampMode = json.optInt("eeClampMode", def.cpu.eeClampMode),
                     vuClampMode = json.optInt("vuClampMode", def.cpu.vuClampMode),
                     vu1ClampMode = json.optInt("vu1ClampMode", def.cpu.vu1ClampMode),
@@ -2470,7 +2483,6 @@ data class Settings(
                     "hwAccurateAlphaTest",
                     json.optBoolean("hwAat", def.display.hwAccurateAlphaTest),
                 ),
-                    vsyncEnable = json.optBoolean("vsyncEnable", def.display.vsyncEnable),
                 ),
                 hwFixes = HwFixesSettings(
                     skipDrawStart = json.optInt("skipDrawStart", def.hwFixes.skipDrawStart),
@@ -2613,6 +2625,7 @@ data class Settings(
                     lsfgDllPath = json.optString("lsfgDllPath", def.graphics.lsfgDllPath),
                     lsfgPerformance = json.optBoolean("lsfgPerformance", def.graphics.lsfgPerformance),
                     lsfgFp16 = json.optBoolean("lsfgFp16", def.graphics.lsfgFp16),
+                    lsfgModel = json.optInt("lsfgModel", def.graphics.lsfgModel),
                     lsfgFlowScale = json.optInt("lsfgFlowScale", def.graphics.lsfgFlowScale),
                     lsfgTargetRate = json.optInt("lsfgTargetRate", def.graphics.lsfgTargetRate),
                     casMode = json.optInt("casMode", def.graphics.casMode),
@@ -2662,6 +2675,7 @@ data class Settings(
             val j = JSONObject()
             if (current.cpu.eeCycleRate         != base.cpu.eeCycleRate)         j.put("eeCycleRate", current.cpu.eeCycleRate)
             if (current.cpu.dynamicEeCycleRate  != base.cpu.dynamicEeCycleRate)  j.put("dynamicEeCycleRate", current.cpu.dynamicEeCycleRate)
+            if (current.cpu.dynamicPacing      != base.cpu.dynamicPacing)      j.put("dynamicPacing", current.cpu.dynamicPacing)
             if (current.cpu.eeCycleSkip         != base.cpu.eeCycleSkip)         j.put("eeCycleSkip", current.cpu.eeCycleSkip)
             if (current.cpu.eeClampMode         != base.cpu.eeClampMode)         j.put("eeClampMode", current.cpu.eeClampMode)
             if (current.cpu.vuClampMode         != base.cpu.vuClampMode)         j.put("vuClampMode", current.cpu.vuClampMode)
@@ -2869,6 +2883,7 @@ data class Settings(
             if (current.graphics.lsfgDllPath         != base.graphics.lsfgDllPath)         j.put("lsfgDllPath", current.graphics.lsfgDllPath)
             if (current.graphics.lsfgPerformance     != base.graphics.lsfgPerformance)     j.put("lsfgPerformance", current.graphics.lsfgPerformance)
             if (current.graphics.lsfgFp16            != base.graphics.lsfgFp16)            j.put("lsfgFp16", current.graphics.lsfgFp16)
+            if (current.graphics.lsfgModel           != base.graphics.lsfgModel)           j.put("lsfgModel", current.graphics.lsfgModel)
             if (current.graphics.lsfgFlowScale       != base.graphics.lsfgFlowScale)       j.put("lsfgFlowScale", current.graphics.lsfgFlowScale)
             if (current.graphics.lsfgTargetRate      != base.graphics.lsfgTargetRate)      j.put("lsfgTargetRate", current.graphics.lsfgTargetRate)
             if (current.graphics.casMode             != base.graphics.casMode)             j.put("casMode", current.graphics.casMode)
@@ -2886,7 +2901,6 @@ data class Settings(
             if (current.osd.osdScale != base.osd.osdScale) j.put("osdScale", current.osd.osdScale)
             if (current.osd.osdColor != base.osd.osdColor) j.put("osdColor", current.osd.osdColor)
             if (current.osd.osdPosition != base.osd.osdPosition) j.put("osdPosition", current.osd.osdPosition)
-            if (current.display.vsyncEnable != base.display.vsyncEnable) j.put("vsyncEnable", current.display.vsyncEnable)
             if (current.osd.osdShowVps != base.osd.osdShowVps) j.put("osdShowVps", current.osd.osdShowVps)
             if (current.osd.osdShowSpeed != base.osd.osdShowSpeed) j.put("osdShowSpeed", current.osd.osdShowSpeed)
             if (current.osd.osdShowCpu != base.osd.osdShowCpu) j.put("osdShowCpu", current.osd.osdShowCpu)
@@ -2938,6 +2952,7 @@ data class Settings(
             cpu = CpuSettings(
                 eeCycleRate = if (overrides.has("eeCycleRate")) overrides.getInt("eeCycleRate") else base.cpu.eeCycleRate,
                 dynamicEeCycleRate = if (overrides.has("dynamicEeCycleRate")) overrides.getBoolean("dynamicEeCycleRate") else base.cpu.dynamicEeCycleRate,
+                dynamicPacing = overrides.optBoolean("dynamicPacing", false),
                 eeCycleSkip = if (overrides.has("eeCycleSkip")) overrides.getInt("eeCycleSkip") else base.cpu.eeCycleSkip,
                 eeClampMode = if (overrides.has("eeClampMode")) overrides.getInt("eeClampMode") else base.cpu.eeClampMode,
                 vuClampMode = if (overrides.has("vuClampMode")) overrides.getInt("vuClampMode") else base.cpu.vuClampMode,
@@ -3071,7 +3086,6 @@ data class Settings(
                 overrides.has("hwAat") -> overrides.getBoolean("hwAat")
                 else -> base.display.hwAccurateAlphaTest
             },
-                vsyncEnable = if (overrides.has("vsyncEnable")) overrides.getBoolean("vsyncEnable") else base.display.vsyncEnable,
             ),
             hwFixes = HwFixesSettings(
                 skipDrawStart = if (overrides.has("skipDrawStart")) overrides.getInt("skipDrawStart") else base.hwFixes.skipDrawStart,
@@ -3224,6 +3238,7 @@ data class Settings(
                 lsfgDllPath = if (overrides.has("lsfgDllPath")) overrides.getString("lsfgDllPath") else base.graphics.lsfgDllPath,
                 lsfgPerformance = if (overrides.has("lsfgPerformance")) overrides.getBoolean("lsfgPerformance") else base.graphics.lsfgPerformance,
                 lsfgFp16 = if (overrides.has("lsfgFp16")) overrides.getBoolean("lsfgFp16") else base.graphics.lsfgFp16,
+                lsfgModel = if (overrides.has("lsfgModel")) overrides.getInt("lsfgModel") else base.graphics.lsfgModel,
                 lsfgFlowScale = if (overrides.has("lsfgFlowScale")) overrides.getInt("lsfgFlowScale") else base.graphics.lsfgFlowScale,
                 lsfgTargetRate = if (overrides.has("lsfgTargetRate")) overrides.getInt("lsfgTargetRate") else base.graphics.lsfgTargetRate,
                 casMode = if (overrides.has("casMode")) overrides.getInt("casMode") else base.graphics.casMode,

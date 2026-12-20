@@ -13,6 +13,7 @@ object InGameOverlay {
     val settingsState = mutableStateOf(Settings())
     val settingsScope = mutableStateOf(SettingsScope.Global)
     val currentSerial = mutableStateOf<String?>(null)
+    val editingGame: Boolean get() = settingsScope.value == SettingsScope.Game && !currentSerial.value.isNullOrBlank()
     val hardcoreOn = mutableStateOf(false)
     val frameLimitOn = mutableStateOf(true)
 
@@ -94,23 +95,26 @@ object InGameOverlay {
      *  snapping back to the top. Keyed by EmulationMenuTab.name to avoid coupling to that enum. */
     val menuTabScroll = HashMap<String, Int>()
 
+    internal fun refreshFrameLimit() {
+        val serial = MainActivityRuntime.currentGame.value?.settingsKey ?: currentSerial.value
+        MainActivityRuntime.changeFrameLimit(ConfigStore.resolveForGame(serial).frameLimit.frameLimitEnable)
+    }
+
     fun saveSettings(changed: Settings) {
         val previous = settingsState.value
         // Setting an auto-tuned value by hand in a game's settings turns auto-tune off for that game; global settings leave it alone.
         val updated = if (settingsScope.value == SettingsScope.Game) AutoTuneStore.withAutoTuneOffForManualChange(previous, changed) else changed
-        settingsState.value = updated
         // `previous` matters: it's how ConfigStore tells a field the user just changed in
         // Game scope from one they never touched, so setting a per-game value that happens
         // to equal global still pins it instead of vanishing.
-        ConfigStore.save(settingsScope.value, currentSerial.value, updated, previous)
-        frameLimitOn.value = updated.frameLimit.frameLimitEnable
+        if (!ConfigStore.save(settingsScope.value, currentSerial.value, updated, previous)) return
+        settingsState.value = updated
 
         if (MainActivityRuntime.nativeReady.value) {
             runCatching {
-                if (previous.frameLimit.frameLimitEnable != updated.frameLimit.frameLimitEnable) {
-                    NativeApp.setSetting("EmuCore/GS", "FrameLimitEnable", "bool", updated.frameLimit.frameLimitEnable.toString())
-                    NativeApp.speedhackLimitermode(if (updated.frameLimit.frameLimitEnable) 0 else 3)
-                    MainActivityRuntime.fastForwardToggleActive = false
+                if (MainActivityRuntime.eState.value != EmuState.STOPPED &&
+                    previous.frameLimit.frameLimitEnable != updated.frameLimit.frameLimitEnable) {
+                    refreshFrameLimit()
                 }
                 if (previous.output.upscaleFloat != updated.output.upscaleFloat &&
                     MainActivityRuntime.eState.value != EmuState.STOPPED
@@ -119,35 +123,17 @@ object InGameOverlay {
                     MainActivityRuntime.upscale.value = updated.output.upscaleFloat.coerceIn(0.25f, 8.0f)
                 }
                 if (MainActivityRuntime.eState.value != EmuState.STOPPED) {
-                    // Regenerate the native per-game INI (gamesettings/<serial>_<CRC>.ini) from the
-                    // resolved settings so a stale key there can't shadow the base layer. Without this a
-                    // legacy per-game key — e.g. TVShader=3 from a reused data folder — survives every
-                    // "Off": VMManager::ApplySettings reloads EmuConfig.GS from base∘game each commit/boot
-                    // and the game layer wins. gameIniBeginWrite uses a fresh (no-Load) interface, so keys
-                    // the user no longer overrides (TVShader once it equals global) are dropped and the
-                    // file is deleted when empty. No-op when no VM (gameIniBeginWrite early-returns).
-                    //
-                    // ★ BEFORE applyTo(), not after. applyTo() is what triggers the commit, and that
-                    // commit re-reads base∘game off disk — so with the write afterwards the commit saw
-                    // the OLD file every time and the game layer clobbered the change that was being
-                    // made. The regenerated file only took effect on the NEXT commit, which is why a
-                    // live shader change appeared to need an app restart, and why it looked
-                    // game-dependent: only games that already had a per-game INI carrying that key
-                    // were affected. ConfigStore.save() above has already stored the new values, so
-                    // resolveForGame() here reads them and nothing depends on applyTo() running first.
-                    currentSerial.value?.takeIf { it.isNotBlank() }?.let { serial ->
-                        ConfigStore.resolveForGame(serial).writeGameSettingsIni(ConfigStore.loadGlobal(), claimsFor = serial)
-                        // The core read that file into its game layer at boot and keeps answering
-                        // from memory, so without a re-read this commit would still apply what the
-                        // file said then: old values, and old answers about which GameDB fixes the
-                        // player has taken back for this game.
-                        NativeApp.reloadGameSettingsLayer()
+                    val serial = currentSerial.value
+                    if (!serial.isNullOrBlank()) {
+                        // A global edit can make an old game key redundant. Regenerate and reload
+                        // the sparse file in either scope, using stored choices, not display defaults.
+                        val stored = ConfigStore.resolveForGame(serial)
+                        val pacingOnly = editingGame && updated.changesOnlyDynamicPacing(previous)
+                        stored.applyToRunningGame(serial, pacingOnly, base = if (editingGame) stored else updated)
+                        if (pacingOnly) return@runCatching
+                    } else {
+                        updated.applyTo()
                     }
-                    // Apply what is stored, not `updated`: in Game scope `updated` includes database values,
-                    // which would read as hand-set hardware fixes (UserHacks) and stop the database's GS fixes applying.
-                    val stored = currentSerial.value?.takeIf { settingsScope.value == SettingsScope.Game && it.isNotBlank() }
-                        ?.let { ConfigStore.resolveForGame(it) }
-                    (stored ?: updated).applyTo()
                 }
                 // ★ Re-assert the OSD MODE after the commit. The Minimal/Full/Off modes are a
                 // LIVE-only flag apply (deliberately not persisted, so they don't overwrite the
@@ -202,7 +188,6 @@ object InGameOverlay {
         currentSerial.value = serial
         settingsScope.value = if (serial == null) SettingsScope.Global else SettingsScope.Game
         settingsState.value = ConfigStore.resolveForDisplay(serial)
-        frameLimitOn.value = settingsState.value.frameLimit.frameLimitEnable
         hardcoreOn.value = runCatching { NativeApp.isHardcoreMode() }.getOrDefault(false)
         if (MainActivityRuntime.eState.value != EmuState.STOPPED) MainActivityRuntime.pauseForOverlay()
         com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.MENU_OPEN)

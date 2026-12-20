@@ -338,6 +338,7 @@ static constexpr const char* s_speed_hack_names[] = {
 	// no entry can carry this one; it is here because GetSpeedHackName() is also the
 	// log and diagnostic spelling, and the table has to stay the length of the enum.
 	"dynamicEECycleRate",
+	"dynamicPacing",
 };
 
 const char* Pcsx2Config::SpeedhackOptions::GetSpeedHackName(SpeedHack id)
@@ -377,6 +378,9 @@ void Pcsx2Config::SpeedhackOptions::Set(SpeedHack id, int value)
 			break;
 		case SpeedHack::IOPThread:
 			iopThread = (value != 0);
+			break;
+		case SpeedHack::DynamicPacing:
+			DynamicPacing = (value != 0);
 			break;
 		case SpeedHack::DynamicEECycleRate:
 			DynamicEECycleRate = (value != 0);
@@ -976,6 +980,7 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 		OpEqu(LsfgDllPath) &&
 		OpEqu(LsfgPerformance) &&
 		OpEqu(LsfgFp16) &&
+		OpEqu(LsfgModel) &&
 		OpEqu(LsfgFlowScale) &&
 		OpEqu(LsfgTargetRate) &&
 
@@ -1263,6 +1268,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapEntryEx(LsfgDllPath, "LsfgDllPath");
 	SettingsWrapEntryEx(LsfgPerformance, "LsfgPerformance");
 	SettingsWrapEntryEx(LsfgFp16, "LsfgFp16");
+	SettingsWrapBitfieldEx(LsfgModel, "LsfgModel");
 	SettingsWrapBitfieldEx(LsfgFlowScale, "LsfgFlowScale");
 	SettingsWrapBitfieldEx(LsfgTargetRate, "LsfgTargetRate");
 
@@ -2163,18 +2169,31 @@ Pcsx2Config::AchievementsOptions::AchievementsOptions()
 	LBOverlays = true;
 }
 
+const char* Pcsx2Config::ArcadeOptions::CardReaderBackendNames[] = {"Native", "External", "Disabled", nullptr};
+
 void Pcsx2Config::ArcadeOptions::LoadSave(SettingsWrapper& wrap)
 {
-	SettingsWrapSection("Arcade");
-	SettingsWrapEntry(ATAVerboseReads);
-	SettingsWrapEntry(RAMVerboseReads);
-	SettingsWrapEntry(SRAMVerboseReads);
-	SettingsWrapEntry(UARTVerbose);
+	{
+		SettingsWrapSection("Arcade");
+		SettingsWrapEntry(ATAVerboseReads);
+		SettingsWrapEntry(RAMVerboseReads);
+		SettingsWrapEntry(SRAMVerboseReads);
+		SettingsWrapEntry(UARTVerbose);
+	}
+	{
+		SettingsWrapSection("CardReader");
+		SettingsWrapEnumEx(CardReaderBackend, "Backend", CardReaderBackendNames);
+		SettingsWrapEntryEx(CardReaderPipe, "Pipe");
+		SettingsWrapEntryEx(CardReaderFolder, "Folder");
+		SettingsWrapEntryEx(CardReaderKeepOriginal, "KeepOriginalBin");
+	}
 }
 
 bool Pcsx2Config::ArcadeOptions::operator==(const ArcadeOptions& right) const
 {
-	return OpEqu(ATAVerboseReads) && OpEqu(RAMVerboseReads) && OpEqu(SRAMVerboseReads) && OpEqu(UARTVerbose);
+	return OpEqu(ATAVerboseReads) && OpEqu(RAMVerboseReads) && OpEqu(SRAMVerboseReads) && OpEqu(UARTVerbose) &&
+		   OpEqu(CardReaderBackend) && OpEqu(CardReaderPipe) && OpEqu(CardReaderFolder) &&
+		   OpEqu(CardReaderKeepOriginal);
 }
 
 bool Pcsx2Config::ArcadeOptions::operator!=(const ArcadeOptions& right) const
@@ -2462,6 +2481,7 @@ void Pcsx2Config::ClearConfiguration(SettingsInterface* dest_si)
 	Pcsx2Config temp;
 	SettingsClearWrapper wrapper(*dest_si);
 	temp.LoadSaveCore(wrapper);
+	dest_si->DeleteValue("EmuCore/Speedhacks", "DynamicPacing");
 }
 
 void Pcsx2Config::ClearInvalidPerGameConfiguration(SettingsInterface* si)

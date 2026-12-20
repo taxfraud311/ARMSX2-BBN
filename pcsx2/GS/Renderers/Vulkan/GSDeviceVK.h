@@ -21,10 +21,13 @@
 
 #ifdef __ANDROID__
 #include "GS/GSRemotePlay.h"
+#include "GS/Renderers/Vulkan/VKPanelPolicy.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -53,7 +56,35 @@ class GSDeviceVK final : public GSDevice
 public:
 	enum : u32
 	{
-		NUM_COMMAND_BUFFERS = 3,
+		DEFAULT_COMMAND_BUFFERS = 3,
+		NUM_COMMAND_BUFFERS = 6,
+	};
+
+	// Grow once. Shrinking the physical ring again could strand live fences.
+	struct CommandRing
+	{
+		template <typename Allocate>
+		void Expand(Allocate allocate)
+		{
+			if (m_attempted)
+				return;
+			m_attempted = true;
+			if (allocate())
+				m_size = NUM_COMMAND_BUFFERS;
+		}
+
+		u32 Next(u32 index) const { return index + 1 == m_size ? 0 : index + 1; }
+
+		u64 ReuseAfter(u64 next, u64 slot, bool pacing) const
+		{
+			if (!pacing && next > DEFAULT_COMMAND_BUFFERS)
+				return std::max(slot, next - DEFAULT_COMMAND_BUFFERS);
+			return slot;
+		}
+
+	private:
+		u32 m_size = DEFAULT_COMMAND_BUFFERS;
+		bool m_attempted = false;
 	};
 
 	struct OptionalExtensions
@@ -310,6 +341,15 @@ public:
 
 	void WaitForGPUIdle();
 
+	void EndPacingChain() override;
+	bool HasPendingPacingChain() const override { return m_chain_pending && !m_last_submit_failed; }
+	void SubmitPacingChain() override;
+	void ResetPacing() override;
+
+	/// Whether the GPU is the slow part: at least 5 of the last 8 presents found the submission of the present before them
+	/// unfinished. One bit a present, the newest lowest, set for unfinished.
+	static constexpr bool IsGPUBehind(u32 unfinished_presents) { return std::popcount(unfinished_presents & 0xFFu) >= 5; }
+
 	// A stream ring replaced its buffer (VKStreamBuffer::Grow). Rebinds whatever refers to it by
 	// handle, from the command buffer being recorded on.
 	void OnStreamRingReplaced(const VKStreamBuffer& ring);
@@ -324,6 +364,16 @@ private:
 	void DisableDebugUtils();
 
 	void SubmitCommandBuffer(VKSwapChain* present_swap_chain);
+
+	/// Between a frame's submit and its present: while the GPU is behind, waits until it has finished the submission of the
+	/// present before. In mailbox mode, frames queued for display faster than the GPU finishes them replace each other, and
+	/// the replaced ones are never seen. The wait also leaves one frame waiting at the GPU instead of two, so the next one is
+	/// begun later and shows newer input. Android 14 and 16 wait for the same frame inside vkQueuePresentKHR, once the new
+	/// one is queued; Android 13 does not.
+	void WaitForPresentBefore();
+	/// Waits for the submission that covers this fence counter, which must not be the command buffer being recorded.
+	void WaitForSubmission(u64 fence_counter);
+
 	void MoveToNextCommandBuffer();
 
 	enum class WaitType
@@ -372,7 +422,8 @@ private:
 	void ResolveDeviceIdentity(u32 max_push_descriptors);
 
 	bool CreateAllocator();
-	bool CreateCommandBuffers();
+	bool CreateCommandBuffers(bool expand = false);
+	u64 ReuseAfter(u32 index) const;
 	bool CreateGlobalDescriptorPool();
 	/// One link of a frame's descriptor-pool chain. See AllocateDescriptorSetFromFramePool.
 	VkDescriptorPool CreateFrameDescriptorPool();
@@ -525,10 +576,21 @@ private:
 	// vkGetCalibratedTimestampsKHR or vkGetCalibratedTimestampsEXT, whichever extension is enabled.
 	PFN_vkGetCalibratedTimestampsKHR m_get_calibrated_timestamps = nullptr;
 
+	CommandRing m_command_ring;
+	u64 m_chain_counter = 0;
+	u64 m_chain_draws = 0;
+	u32 m_chain_counted = 0;
+	bool m_chain_pending = false;
+	bool m_chain_found_behind = false;
+
 	std::array<FrameResources, NUM_COMMAND_BUFFERS> m_frame_resources;
 	u64 m_next_fence_counter = 1;
 	u64 m_completed_fence_counter = 0;
 	u32 m_current_frame = 0;
+
+	// For WaitForPresentBefore: the last submission that was presented, and what IsGPUBehind reads.
+	u64 m_last_present_fence_counter = 0;
+	u32 m_unfinished_presents = 0;
 
 	bool m_last_submit_failed = false;
 
@@ -680,6 +742,11 @@ public:
 private:
 	std::unique_ptr<VKSwapChain> m_swap_chain;
 	bool m_resize_requested = false;
+#ifdef __ANDROID__
+	GSVSyncMode m_requested_vsync_mode = GSVSyncMode::Disabled;
+	PanelSync::PanelQueue m_panel_queue;
+#endif
+	GSVSyncMode* ResetPanelPresentation(bool new_surface);
 	bool m_is_presenting = false;
 
 	VkDescriptorSetLayout m_utility_ds_layout = VK_NULL_HANDLE;
@@ -835,6 +902,28 @@ private:
 	void DoFXAA(GSTexture* sTex, GSTexture* dTex) final;
 	bool DoApplyShaderChain(GSTexture* sTex, GSTexture* dTex) override;
 
+public:
+	/// Runs the loaded shader chain on a frame generation produced, recorded into [cmd] (frame
+	/// generation's own command buffer, not the device's). [in] is in SHADER_READ_ONLY_OPTIMAL and
+	/// [out] in COLOR_ATTACHMENT_OPTIMAL, where the chain leaves it. False when no chain is loaded,
+	/// or it failed: the caller shows the frame unshaded.
+	/// Where a pixel of the ImGui overlay lands on the swap chain image, turned as RenderImGui turns
+	/// it under a rotated present. Returns false, writing nothing, when the present is not turned.
+	bool OverlayPixelToSwapChain(float lx, float ly, float& px, float& py) const;
+
+	/// The present's copy pipeline, for frame generation's draw of a generated frame on a rotated present.
+	VkPipeline GetPresentCopyPipeline() const { return m_present[static_cast<int>(PresentShader::COPY)]; }
+
+	/// The present's quad for [draw] (presentation pixels): its corners top-left, top-right, bottom-left,
+	/// bottom-right in swap chain NDC, turned as DrawStretchRect turns the real frame's. False when the
+	/// present is not turned.
+	bool PresentQuadNDC(const float draw[4], float ndc[8]) const;
+
+	bool ShadeGeneratedFrame(VkCommandBuffer cmd, VkImage in, VkFormat in_format, u32 in_w, u32 in_h,
+		VkImage out, VkFormat out_format, u32 out_w, u32 out_h);
+
+private:
+
 	/// librashader filter chain state. The handle is void* rather than
 	/// libra_vk_filter_chain_t so this header doesn't need librashader.h — that header
 	/// only exists when the Rust toolchain built the lib (ARMSX2_HAS_LIBRASHADER).
@@ -922,7 +1011,7 @@ private:
 	/// Brings frame generation up or down to match the settings, rebuilding the swap chain first when
 	/// it does not suit frame generation. Called from DoBeginPresent before the acquire, and nowhere
 	/// a recorded command buffer uses the swap chain.
-	void UpdateFrameGeneration();
+	bool UpdatePresentation();
 	bool RebuildSwapChainForFrameGeneration();
 
 	void DestroyResources();

@@ -15,6 +15,8 @@ add_pcsx2_test(gs_vertex_tests
 	gs_back_thread_policy_tests.cpp
 	gs_interlace_policy_tests.cpp
 	gs_field_shift_policy_tests.cpp
+	gs_field_show_tests.cpp
+	panel_clock_tests.cpp
 	gs_framebuffer_fetch_policy_tests.cpp
 	gs_draw_road_tests.cpp
 	gs_date_road_tests.cpp
@@ -36,6 +38,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_vk_builder_limits_tests.cpp
 	gs_vk_calibrated_timestamps_tests.cpp
 	gs_vk_readback_kick_tests.cpp
+	gs_vk_present_wait_tests.cpp
 	gs_gpu_profile_tests.cpp
 	gs_draw_staging_tests.cpp
 	gs_draw_env_snapshot_tests.cpp
@@ -132,6 +135,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_field_shift_detector_tests.cpp
 	gs_device_loss_tests.cpp
 	gs_channel_shuffle_cover_tests.cpp
+	gs_depth_shuffle_tests.cpp
 	gs_sw_palette_block_copy_tests.cpp
 	gs_target_dirty_tests.cpp
 	gs_lean_target_tests.cpp
@@ -144,6 +148,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_hash_cache_inject_tests.cpp
 	gs_hash_cache_limits_tests.cpp
 	gs_xxh_block_hasher_tests.cpp
+	gs_texture_replacement_loader_tests.cpp
 	gs_texture_replacement_worker_tests.cpp
 	gs_texture_name_pin_tests.cpp
 	gs_block_id_tests.cpp
@@ -218,6 +223,12 @@ target_link_libraries(gs_dump_bundle_tests PUBLIC
 	common
 	libzip::zip
 )
+
+if(USE_OPENGL)
+	add_pcsx2_test(gl_stream_buffer_tests gl_stream_buffer_tests.cpp)
+	target_include_directories(gl_stream_buffer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../../pcsx2)
+	target_link_libraries(gl_stream_buffer_tests PRIVATE PCSX2_FLAGS common)
+endif()
 
 # The RAISR texture upscaler engine has no GS, GPU or settings dependencies, so its tests compile
 # it directly rather than linking the emulator: this builds in seconds and shows the engine

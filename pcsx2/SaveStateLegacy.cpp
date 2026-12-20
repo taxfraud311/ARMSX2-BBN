@@ -660,9 +660,7 @@ bool SaveStateBase::FreezeInternalsLegacy(Error* error)
 		tlb[i].EntryLo0.UL = st.tlb[i].EntryLo0;
 		tlb[i].EntryLo1.UL = st.tlb[i].EntryLo1;
 	}
-	// cachedTlbs is deliberately untouched: PostLoadPrep diffs tlb[] against
-	// the pre-load backup and Unmap/MapTLB maintain the cache incrementally,
-	// exactly as for an in-session TLB rewrite.
+	// PostLoadPrep rebuilds cachedTlbs from these entries.
 
 	AllowParams1 = st.allowParams1;
 	AllowParams2 = st.allowParams2;
@@ -675,7 +673,7 @@ bool SaveStateBase::FreezeInternalsLegacy(Error* error)
 		return false;
 
 	// rcnt (untagged). vSyncInfo and the legacy `gates` word are discarded:
-	// both are recomputed (UpdateVSyncRate(true) in PostLoadPrep, cpuRcntSet
+	// both are recomputed (ResetVSyncRate() in PostLoadPrep, cpuRcntSet
 	// here).
 	{
 		OldState::Counter_9A2C oc[4];
@@ -713,7 +711,7 @@ bool SaveStateBase::FreezeInternalsLegacy(Error* error)
 		nextDeltaCounter = nc;
 		nextStartCounter = widen_ee(nsc);
 		// Rescheduling (cpuRcntSet) happens in PostLoadPrep via
-		// UpdateVSyncRate(true), which also rebuilds vSyncInfo.
+		// ResetVSyncRate(), which also rebuilds vSyncInfo.
 	}
 
 	if (!gsFreeze())

@@ -74,20 +74,13 @@ static void PostLoadPrep()
 {
 	resetCache();
 //	WriteCP0Status(cpuRegs.CP0.n.Status.val);
-	for (int i = 0; i < 48; i++)
-	{
-		if (std::memcmp(&s_tlb_backup[i], &tlb[i], sizeof(tlbs)) != 0)
-		{
-			UnmapTLB(s_tlb_backup[i], i);
-			MapTLB(tlb[i], i);
-		}
-	}
+	RestoreTLBMappings(s_tlb_backup);
 
 	if (EmuConfig.Gamefixes.GoemonTlbHack) GoemonPreloadTlb();
 	CBreakPoints::SetSkipFirst(BREAKPOINT_EE, 0);
 	CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, 0);
 
-	UpdateVSyncRate(true);
+	ResetVSyncRate();
 
 	// The recent VI writes behind the VU branch hazard are not in the state.
 	std::memset(VU0.VIWrites, 0, sizeof(VU0.VIWrites));
@@ -208,7 +201,10 @@ bool SaveStateBase::FreezeInternals(Error* error)
 		fpuRegsFromWire(fpu_wire);
 
 	Freeze(tlb);			// tlbs
-	Freeze(cachedTlbs);		// cached tlbs
+	if (IsSaving())
+		Freeze(cachedTlbs);
+	else
+		FreezeSkip(sizeof(cachedTlbs)); // Rebuilt from tlb after loading.
 	Freeze(AllowParams1);	//OSDConfig written (Fast Boot)
 	Freeze(AllowParams2);
 
