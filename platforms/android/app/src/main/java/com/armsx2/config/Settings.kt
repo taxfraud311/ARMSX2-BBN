@@ -328,6 +328,11 @@ data class EmuCoreSettings(
     /** EmuCore/HostFs — host: filesystem access in the VM, for ELF/homebrew and mods
      *  (e.g. modded Persona 3 FES). Per-game capable; applies on the next game boot. */
     val hostFs: Boolean = false,
+    /** EmuCore/CdvdPrecache — read the whole disc image into memory when a game boots, so the game
+     *  never waits on storage. A slow SD card can stall a disc read long enough to drop frames. Takes as
+     *  much memory as the image file; when the device runs short part way, the core gives the memory
+     *  back and reads from storage as before. Per-game capable; applies on the next game boot. */
+    val cdvdPrecache: Boolean = false,
     /** EmuCore/AutoTune — automatic performance tuning: when a game keeps missing frames, the core tries
      *  performance settings one at a time and keeps the ones that help, saved in the game's own settings
      *  (see [com.armsx2.config.AutoTuneStore]). Off by default. */
@@ -409,8 +414,9 @@ data class DisplaySettings(
     val antiBlur: Boolean = true,
     /** EmuCore/GS/disable_interlace_offset — disable interlace offset. Default off. */
     val disableInterlaceOffset: Boolean = false,
-    /** EmuCore/GS/SyncToHostRefreshRate — pace emulation to the host refresh. Default off. */
-    val syncToHostRefresh: Boolean = false,
+    /** EmuCore/GS/PanelSync — time the game to the screen's refresh. Default on. Replaces
+     *  EmuCore/GS/SyncToHostRefreshRate, which Android no longer uses. */
+    val panelSync: Boolean = true,
     /** EmuCore/GS/DisableFramebufferFetch — disable the framebuffer-fetch path. Default off. */
     val disableFramebufferFetch: Boolean = false,
     /** EmuCore/GS/DisableSwapChainPreRotation — leave the screen's rotation to the compositor instead
@@ -1065,6 +1071,7 @@ data class Settings(
         put("EmuCore", "EnableNoInterlacingPatches", "bool", emuCore.enableNoInterlacingPatches.toString())
         put("EmuCore", "EnableFastBoot", "bool", emuCore.enableFastBoot.toString())
         put("EmuCore", "HostFs", "bool", emuCore.hostFs.toString())
+        put("EmuCore", "CdvdPrecache", "bool", emuCore.cdvdPrecache.toString())
         put("EmuCore", "AutoTune", "bool", emuCore.autoTune.toString())
         put("Achievements", "Enabled", "bool", emuCore.achievements.enabled.toString())
         put("Achievements", "ChallengeMode", "bool", emuCore.achievements.hardcore.toString())
@@ -1394,6 +1401,7 @@ data class Settings(
                 enableNoInterlacingPatches = boolAt("EmuCore/EnableNoInterlacingPatches") ?: this.emuCore.enableNoInterlacingPatches,
                 enableFastBoot = boolAt("EmuCore/EnableFastBoot") ?: this.emuCore.enableFastBoot,
                 hostFs = boolAt("EmuCore/HostFs") ?: this.emuCore.hostFs,
+                cdvdPrecache = boolAt("EmuCore/CdvdPrecache") ?: this.emuCore.cdvdPrecache,
                 autoTune = boolAt("EmuCore/AutoTune") ?: this.emuCore.autoTune,
                 achievements = AchievementsSettings(
                 enabled = boolAt("Achievements/Enabled") ?: this.emuCore.achievements.enabled,
@@ -1443,7 +1451,8 @@ data class Settings(
                 showOverscan = boolAt("EmuCore/GS/pcrtc_overscan") ?: this.display.showOverscan,
                 antiBlur = boolAt("EmuCore/GS/pcrtc_antiblur") ?: this.display.antiBlur,
                 disableInterlaceOffset = boolAt("EmuCore/GS/disable_interlace_offset") ?: this.display.disableInterlaceOffset,
-                syncToHostRefresh = boolAt("EmuCore/GS/SyncToHostRefreshRate") ?: this.display.syncToHostRefresh,
+                panelSync = boolAt("EmuCore/GS/PanelSync") ?: boolAt("EmuCore/GS/SyncToHostRefreshRate")?.not()
+                    ?: this.display.panelSync,
                 disableFramebufferFetch = boolAt("EmuCore/GS/DisableFramebufferFetch") ?: this.display.disableFramebufferFetch,
                 disableSwapChainPreRotation = boolAt("EmuCore/GS/DisableSwapChainPreRotation") ?: this.display.disableSwapChainPreRotation,
                 hwRov = boolAt("EmuCore/GS/HWROV") ?: this.display.hwRov,
@@ -1706,7 +1715,10 @@ data class Settings(
             writeGameSettingsIni(ConfigStore.loadGlobal(), serial)
             return
         }
-        writeGameSettingsIni(ConfigStore.loadGlobal(), claimsFor = serial)
+        // The core takes the disc in the drive for the running game. After a swap that can be another
+        // game's disc, whose file these settings must not go into: name this game's file instead.
+        val named = serial.takeIf { running != null && com.armsx2.ui.emulation.DiscSwap.otherGameInDrive }
+        writeGameSettingsIni(ConfigStore.loadGlobal(), named, claimsFor = serial)
         NativeApp.reloadGameSettingsLayer(pacingOnly)
         if (!pacingOnly) base.applyTo()
     }
@@ -1886,7 +1898,7 @@ data class Settings(
         put("EmuCore/GS", "pcrtc_overscan", "bool", display.showOverscan.toString())
         put("EmuCore/GS", "pcrtc_antiblur", "bool", display.antiBlur.toString())
         put("EmuCore/GS", "disable_interlace_offset", "bool", display.disableInterlaceOffset.toString())
-        put("EmuCore/GS", "SyncToHostRefreshRate", "bool", display.syncToHostRefresh.toString())
+        put("EmuCore/GS", "PanelSync", "bool", display.panelSync.toString())
         put("EmuCore/GS", "DisableFramebufferFetch", "bool", display.disableFramebufferFetch.toString())
         put("EmuCore/GS", "DisableSwapChainPreRotation", "bool", display.disableSwapChainPreRotation.toString())
         put("EmuCore/GS", "HWROV", "bool", display.hwRov.toString())
@@ -2050,6 +2062,7 @@ data class Settings(
         put("enableNoInterlacingPatches", emuCore.enableNoInterlacingPatches)
         put("enableFastBoot", emuCore.enableFastBoot)
         put("hostFs", emuCore.hostFs)
+        put("cdvdPrecache", emuCore.cdvdPrecache)
         put("autoTune", emuCore.autoTune)
         put("achievementsEnabled", emuCore.achievements.enabled)
         put("achievementsHardcore", emuCore.achievements.hardcore)
@@ -2094,7 +2107,7 @@ data class Settings(
         put("showOverscan", display.showOverscan)
         put("antiBlur", display.antiBlur)
         put("disableInterlaceOffset", display.disableInterlaceOffset)
-        put("syncToHostRefresh", display.syncToHostRefresh)
+        put("panelSync", display.panelSync)
         put("disableFramebufferFetch", display.disableFramebufferFetch)
         put("disableSwapChainPreRotation", display.disableSwapChainPreRotation)
         put("hwRov", display.hwRov)
@@ -2417,6 +2430,7 @@ data class Settings(
                     enableNoInterlacingPatches = json.optBoolean("enableNoInterlacingPatches", def.emuCore.enableNoInterlacingPatches),
                     enableFastBoot = json.optBoolean("enableFastBoot", def.emuCore.enableFastBoot),
                     hostFs = json.optBoolean("hostFs", def.emuCore.hostFs),
+                    cdvdPrecache = json.optBoolean("cdvdPrecache", def.emuCore.cdvdPrecache),
                     autoTune = json.optBoolean("autoTune", def.emuCore.autoTune),
                     achievements = AchievementsSettings(
                     enabled = json.optBoolean("achievementsEnabled", def.emuCore.achievements.enabled),
@@ -2465,7 +2479,7 @@ data class Settings(
                     showOverscan = json.optBoolean("showOverscan", def.display.showOverscan),
                     antiBlur = json.optBoolean("antiBlur", def.display.antiBlur),
                     disableInterlaceOffset = json.optBoolean("disableInterlaceOffset", def.display.disableInterlaceOffset),
-                    syncToHostRefresh = json.optBoolean("syncToHostRefresh", def.display.syncToHostRefresh),
+                    panelSync = json.optBoolean("panelSync", def.display.panelSync),
                     disableFramebufferFetch = json.optBoolean("disableFramebufferFetch", def.display.disableFramebufferFetch),
                     disableSwapChainPreRotation = json.optBoolean("disableSwapChainPreRotation", def.display.disableSwapChainPreRotation),
                     hwRov = json.optBoolean("hwRov", def.display.hwRov),
@@ -2730,6 +2744,7 @@ data class Settings(
             if (current.emuCore.enableNoInterlacingPatches != base.emuCore.enableNoInterlacingPatches) j.put("enableNoInterlacingPatches", current.emuCore.enableNoInterlacingPatches)
             if (current.emuCore.enableFastBoot != base.emuCore.enableFastBoot) j.put("enableFastBoot", current.emuCore.enableFastBoot)
             if (current.emuCore.hostFs != base.emuCore.hostFs) j.put("hostFs", current.emuCore.hostFs)
+            if (current.emuCore.cdvdPrecache != base.emuCore.cdvdPrecache) j.put("cdvdPrecache", current.emuCore.cdvdPrecache)
             if (current.emuCore.autoTune != base.emuCore.autoTune) j.put("autoTune", current.emuCore.autoTune)
             if (current.emuCore.achievements.enabled != base.emuCore.achievements.enabled) j.put("achievementsEnabled", current.emuCore.achievements.enabled)
             if (current.emuCore.achievements.hardcore != base.emuCore.achievements.hardcore) j.put("achievementsHardcore", current.emuCore.achievements.hardcore)
@@ -2772,7 +2787,7 @@ data class Settings(
             if (current.display.showOverscan         != base.display.showOverscan)         j.put("showOverscan", current.display.showOverscan)
             if (current.display.antiBlur             != base.display.antiBlur)             j.put("antiBlur", current.display.antiBlur)
             if (current.display.disableInterlaceOffset != base.display.disableInterlaceOffset) j.put("disableInterlaceOffset", current.display.disableInterlaceOffset)
-            if (current.display.syncToHostRefresh    != base.display.syncToHostRefresh)    j.put("syncToHostRefresh", current.display.syncToHostRefresh)
+            if (current.display.panelSync            != base.display.panelSync)            j.put("panelSync", current.display.panelSync)
             if (current.display.disableFramebufferFetch != base.display.disableFramebufferFetch) j.put("disableFramebufferFetch", current.display.disableFramebufferFetch)
             if (current.display.disableSwapChainPreRotation != base.display.disableSwapChainPreRotation) j.put("disableSwapChainPreRotation", current.display.disableSwapChainPreRotation)
             if (current.display.hwRov != base.display.hwRov) j.put("hwRov", current.display.hwRov)
@@ -3014,6 +3029,7 @@ data class Settings(
                 enableNoInterlacingPatches = if (overrides.has("enableNoInterlacingPatches")) overrides.getBoolean("enableNoInterlacingPatches") else base.emuCore.enableNoInterlacingPatches,
                 enableFastBoot = if (overrides.has("enableFastBoot")) overrides.getBoolean("enableFastBoot") else base.emuCore.enableFastBoot,
                 hostFs = if (overrides.has("hostFs")) overrides.getBoolean("hostFs") else base.emuCore.hostFs,
+                cdvdPrecache = if (overrides.has("cdvdPrecache")) overrides.getBoolean("cdvdPrecache") else base.emuCore.cdvdPrecache,
                 autoTune = if (overrides.has("autoTune")) overrides.getBoolean("autoTune") else base.emuCore.autoTune,
                 achievements = AchievementsSettings(
                 enabled = if (overrides.has("achievementsEnabled")) overrides.getBoolean("achievementsEnabled") else base.emuCore.achievements.enabled,
@@ -3067,7 +3083,7 @@ data class Settings(
                 showOverscan = if (overrides.has("showOverscan")) overrides.getBoolean("showOverscan") else base.display.showOverscan,
                 antiBlur = if (overrides.has("antiBlur")) overrides.getBoolean("antiBlur") else base.display.antiBlur,
                 disableInterlaceOffset = if (overrides.has("disableInterlaceOffset")) overrides.getBoolean("disableInterlaceOffset") else base.display.disableInterlaceOffset,
-                syncToHostRefresh = if (overrides.has("syncToHostRefresh")) overrides.getBoolean("syncToHostRefresh") else base.display.syncToHostRefresh,
+                panelSync = if (overrides.has("panelSync")) overrides.getBoolean("panelSync") else base.display.panelSync,
                 disableFramebufferFetch = if (overrides.has("disableFramebufferFetch")) overrides.getBoolean("disableFramebufferFetch") else base.display.disableFramebufferFetch,
                 disableSwapChainPreRotation = if (overrides.has("disableSwapChainPreRotation")) overrides.getBoolean("disableSwapChainPreRotation") else base.display.disableSwapChainPreRotation,
                 hwRov = if (overrides.has("hwRov")) overrides.getBoolean("hwRov") else base.display.hwRov,

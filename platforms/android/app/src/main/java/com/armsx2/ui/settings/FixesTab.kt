@@ -80,13 +80,6 @@ fun FixesTab(state: MutableState<Settings>) {
         ) { apply(s.copy(display = s.display.copy(disableInterlaceOffset = it))) }
         SettingsDivider()
         ToggleRow(
-            str("fixes.syncToHostRefresh.label"),
-            s.display.syncToHostRefresh,
-            description = str("fixes.syncToHostRefresh.desc"),
-            field = "syncToHostRefresh",
-        ) { apply(s.copy(display = s.display.copy(syncToHostRefresh = it))) }
-        SettingsDivider()
-        ToggleRow(
             str("fixes.disableFramebufferFetch.label"),
             s.display.disableFramebufferFetch,
             description = str("fixes.disableFramebufferFetch.desc"),
@@ -584,7 +577,8 @@ private fun PineSection(state: MutableState<Settings>) {
 
 /** Extended RAM: the 128MB EE / 8MB IOP map of a development console. Not inside the recompiler
  *  section, whose warning says its changes reach the running game: the core sizes guest memory
- *  only when a game boots or resets, so this one waits for the next boot. */
+ *  only when a game boots or resets, so this one waits for the next boot. Disc precaching sits
+ *  beside it for the same reason: the image is read into memory when the game boots. */
 @Composable
 private fun MemorySection(state: MutableState<Settings>) {
     val s = state.value
@@ -597,6 +591,12 @@ private fun MemorySection(state: MutableState<Settings>) {
             description = str("fixes.extraMemory.desc"),
             field = "extraMemory",
         ) { apply(s.copy(cpu = s.cpu.copy(extraMemory = it))) }
+        ToggleRow(
+            str("fixes.cdvdPrecache.label"),
+            s.emuCore.cdvdPrecache,
+            description = str("fixes.cdvdPrecache.desc"),
+            field = "cdvdPrecache",
+        ) { apply(s.copy(emuCore = s.emuCore.copy(cdvdPrecache = it))) }
     }
 }
 
